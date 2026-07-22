@@ -1,0 +1,32 @@
+# Dependencias y build
+node_modules/
+dist/
+
+# Variables de entorno y secretos
+.env
+.env.local
+.env.*.local
+
+# Caché de runtime (torrents, subs, transcode)
+server/.cache/
+
+# Logs
+*.log
+npm-debug.log*
+
+# SO
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editores / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Vite
+.vite/
+
+# Cobertura y tests
+coverage/
