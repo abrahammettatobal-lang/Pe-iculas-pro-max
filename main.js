@@ -45,6 +45,13 @@ class P2PStreamController {
       latinoBtn: document.getElementById('latino-btn'),
       magnetInput: document.getElementById('magnet-input'),
       streamBtn: document.getElementById('stream-btn'),
+      magnetPanel: document.getElementById('magnet-panel'),
+      magnetToggle: document.getElementById('magnet-toggle'),
+      menuBtn: document.getElementById('menu-btn'),
+      homeView: document.getElementById('home-view'),
+      homeEmpty: document.getElementById('home-empty'),
+      watchView: document.getElementById('watch-view'),
+      watchTitle: document.getElementById('watch-title'),
       playerContainer: document.querySelector('.player-container'),
       playerIdle: document.querySelector('.player-idle'),
       playerToolbar: document.getElementById('player-toolbar'),
@@ -58,6 +65,7 @@ class P2PStreamController {
       resultsClose: document.getElementById('results-close'),
       loadMoreBtn: document.getElementById('load-more-btn'),
       torrentPanel: document.getElementById('torrent-panel'),
+      torrentBackdrop: document.getElementById('torrent-backdrop'),
       torrentList: document.getElementById('torrent-list'),
       torrentTitle: document.getElementById('torrent-title'),
       torrentBack: document.getElementById('torrent-back'),
@@ -111,6 +119,8 @@ class P2PStreamController {
           await this.playFromHash(route.hash);
           break;
         default:
+          // Home: mostrar catálogo popular directamente
+          await this.browseCatalog({ fromRoute: true });
           break;
       }
     } catch (err) {
@@ -164,15 +174,41 @@ class P2PStreamController {
 
     this.ui.resultsClose.addEventListener('click', () => this.hideResults());
     this.ui.torrentBack.addEventListener('click', () => this.hideTorrentPicker());
+    this.ui.torrentBackdrop?.addEventListener('click', () => this.hideTorrentPicker());
     this.ui.loadMoreBtn.addEventListener('click', () => this.loadMoreBrowse());
 
+    this.ui.magnetToggle?.addEventListener('click', () => {
+      const panel = this.ui.magnetPanel;
+      if (!panel) return;
+      panel.classList.toggle('hidden');
+      this.ui.magnetToggle.classList.toggle('active', !panel.classList.contains('hidden'));
+      if (!panel.classList.contains('hidden')) this.ui.magnetInput?.focus();
+    });
+
+    this.ui.menuBtn?.addEventListener('click', () => {
+      document.body.classList.toggle('sidebar-toggled');
+    });
+
     window.addEventListener('beforeunload', () => this.cleanup());
+  }
+
+  showHomeView() {
+    this.ui.watchView?.classList.add('hidden');
+    this.ui.homeView?.classList.remove('hidden');
+    document.body.classList.remove('is-watching');
+  }
+
+  showWatchView() {
+    this.ui.homeView?.classList.add('hidden');
+    this.ui.watchView?.classList.remove('hidden');
+    document.body.classList.add('is-watching');
   }
 
   hideResults() {
     this.ui.resultsPanel.classList.add('hidden');
     this.ui.resultsList.innerHTML = '';
     this.ui.loadMoreBtn.classList.add('hidden');
+    this.ui.homeEmpty?.classList.remove('hidden');
     this.catalogMode = null;
   }
 
@@ -180,7 +216,6 @@ class P2PStreamController {
     this.ui.torrentPanel.classList.add('hidden');
     this.ui.torrentList.innerHTML = '';
     this.ui.torrentPanel.querySelector('.torrent-audio-slot')?.remove();
-    this.ui.resultsPanel.classList.remove('hidden');
   }
 
   hideAllPanels() {
@@ -190,18 +225,20 @@ class P2PStreamController {
 
   titleHtml(movie) {
     const { main, sub } = this.displayTitle(movie);
-    const subLine = sub ? `<div class="title-es">${this.escapeHtml(sub)}</div>` : '';
-    return `<div class="result-title">${this.escapeHtml(main)}</div>${subLine}`;
+    const subLine = sub ? `<p class="video-card-sub">${this.escapeHtml(sub)}</p>` : '';
+    return `<h3 class="video-card-title">${this.escapeHtml(main)}</h3>${subLine}`;
   }
 
   sourceBadge(movie) {
-    if (movie.source === 'latino') return '<span class="latino-badge">ES · Latino</span>';
-    return '<span class="yts-badge">EN · YTS</span>';
+    if (movie.source === 'latino') return '<span class="thumb-lang latino">ES</span>';
+    return '<span class="thumb-lang yts">EN</span>';
   }
 
   displayTitle(movie) {
     if (movie.source === 'latino') {
-      return { main: movie.title_es || movie.title, sub: movie.title !== movie.title_es ? movie.title : 'Release latino / multi-idioma' };
+      const main = movie.title_es || movie.title;
+      const sub = movie.title_es ? 'Latino / castellano' : 'Release latino / multi-idioma';
+      return { main, sub };
     }
     const es = movie.title_es;
     if (es && es !== movie.title) {
@@ -282,33 +319,44 @@ class P2PStreamController {
     movies.forEach((movie) => {
       const torrents = this.getViableTorrents(movie);
       const best = torrents[0];
+      const li = document.createElement('li');
       const item = document.createElement('button');
       item.type = 'button';
-      item.className = 'result-item';
+      item.className = 'video-card';
 
-      const poster = movie.medium_cover_image
-        ? `<img class="result-poster" src="${movie.medium_cover_image}" alt="" loading="lazy">`
-        : `<div class="result-poster placeholder">${movie.source === 'latino' ? 'ES' : 'NO IMG'}</div>`;
+      const cover = movie.medium_cover_image;
+      const thumb = cover
+        ? `<img class="thumb-bg" src="${cover}" alt="" aria-hidden="true" loading="lazy">
+           <img class="thumb-poster" src="${cover}" alt="" loading="lazy">`
+        : `<div class="thumb-placeholder">${movie.source === 'latino' ? 'SIN PÓSTER · ES' : 'SIN PÓSTER'}</div>`;
 
-      const year = movie.year ? ` · ${movie.year}` : '';
-      const rating = movie.rating != null ? ` · ★ ${movie.rating}` : '';
-      const qualities = [...new Set(torrents.map((t) => t.quality))].join(', ');
+      const year = movie.year ? `${movie.year}` : '';
+      const rating = movie.rating != null ? `★ ${movie.rating}` : '';
+      const meta = [year, rating].filter(Boolean).join(' · ');
+      const qualities = [...new Set(torrents.map((t) => t.quality))];
+      const topQuality = qualities[0] ?? '';
 
       item.innerHTML = `
-        ${poster}
-        <div class="result-info">
-          ${this.titleHtml(movie)}
-          <div class="result-meta">${year}${rating}</div>
-          <div class="result-seeds">${torrents.length} versión(es) · ${qualities} · máx. ${best.seeds} seeds</div>
+        <div class="video-card-thumb">
+          ${thumb}
+          ${this.sourceBadge(movie)}
+          ${topQuality ? `<span class="thumb-quality">${topQuality}</span>` : ''}
         </div>
-        ${this.sourceBadge(movie)}
+        <div class="video-card-body">
+          ${this.titleHtml(movie)}
+          ${meta ? `<p class="video-card-meta">${meta}</p>` : ''}
+          <p class="video-card-seeds">${torrents.length} versión(es) · ${qualities.join(', ')} · máx. ${best.seeds} seeds</p>
+        </div>
       `;
       item.addEventListener('click', () => this.showTorrentPicker(movie));
-      this.ui.resultsList.appendChild(item);
+      li.appendChild(item);
+      this.ui.resultsList.appendChild(li);
     });
   }
 
   renderResults(movies, title, { showLoadMore = false } = {}) {
+    this.showHomeView();
+    this.ui.homeEmpty?.classList.add('hidden');
     this.ui.resultsTitle.textContent = title;
     this.ui.resultsList.innerHTML = '';
     this.appendResults(movies);
@@ -325,12 +373,12 @@ class P2PStreamController {
       return;
     }
 
-    this.ui.resultsPanel.classList.add('hidden');
-    this.ui.torrentTitle.textContent = `${display.main} — elige calidad y audio`;
+    this.ui.torrentTitle.textContent = display.main;
     this.ui.torrentList.innerHTML = '';
     this.ui.torrentPanel.querySelector('.torrent-audio-slot')?.remove();
 
     torrents.forEach((torrent) => {
+      const li = document.createElement('li');
       const item = document.createElement('button');
       item.type = 'button';
       item.className = 'torrent-item';
@@ -340,14 +388,15 @@ class P2PStreamController {
       item.innerHTML = `
         <span class="torrent-badge">${torrent.quality}</span>
         <div class="torrent-info">
-          <div class="torrent-title">${torrent.quality} · ${torrent.type || 'web'} · ${torrent.size || '?'}</div>
+          <div class="torrent-title">${torrent.type || 'web'} · ${torrent.size || '?'}</div>
           <div class="torrent-meta">Audio ${this.formatAudio(torrent)}${dualHint}</div>
           <div class="torrent-seeds">${torrent.seeds} seeds · ${torrent.peers ?? 0} peers</div>
         </div>
       `;
 
       item.addEventListener('click', () => this.selectTorrent(movie, torrent));
-      this.ui.torrentList.appendChild(item);
+      li.appendChild(item);
+      this.ui.torrentList.appendChild(li);
     });
 
     this.ui.torrentPanel.classList.remove('hidden');
@@ -726,8 +775,12 @@ class P2PStreamController {
   }
 
   log(msg, isError = false) {
-    this.ui.log.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
-    this.ui.log.className = `sys-logs ${isError ? 'error' : ''}`;
+    const el = this.ui.log;
+    if (!el) return;
+    el.textContent = msg;
+    el.className = `status-toast visible${isError ? ' error' : ''}`;
+    clearTimeout(this._logTimer);
+    this._logTimer = setTimeout(() => el.classList.remove('visible'), isError ? 6000 : 4000);
   }
 
   async fetchJson(url) {
@@ -889,7 +942,7 @@ class P2PStreamController {
       });
     } else {
       this.appendResults(batch);
-      const shown = this.ui.resultsList.querySelectorAll('.result-item').length;
+      const shown = this.ui.resultsList.querySelectorAll('.video-card').length;
       this.ui.resultsTitle.textContent = `${browseLabel} · ${shown} cargadas (pág. ${this.browsePage})${titleSuffix}`;
       this.ui.loadMoreBtn.classList.remove('hidden');
     }
@@ -1365,6 +1418,9 @@ class P2PStreamController {
     if (this.playbackBooting || this.playbackStarted) return false;
     this.playbackBooting = true;
 
+    this.showWatchView();
+    if (this.ui.watchTitle && titleDisplay) this.ui.watchTitle.textContent = titleDisplay;
+
     const mountPoint = this.ui.mountPoint;
     mountPoint.innerHTML = '';
     this.removeAudioPicker();
@@ -1630,6 +1686,8 @@ class P2PStreamController {
   async processMagnet(magnetURI, titleDisplay = 'Manual Payload', { fromRoute = false } = {}) {
     if (!magnetURI) return;
 
+    this.showWatchView();
+    if (this.ui.watchTitle) this.ui.watchTitle.textContent = titleDisplay;
     this.log('Enviando magnet al puente Node...');
     this.setPlayerOverlay('Conectando al swarm P2P...', 'loading');
     this.setUIState(true);
@@ -1683,9 +1741,6 @@ class P2PStreamController {
     this.ui.browseBtn.disabled = isProcessing;
     this.ui.latinoBtn.disabled = isProcessing;
     this.ui.streamBtn.disabled = isProcessing && mode === 'streaming';
-    this.ui.searchBtn.textContent = isProcessing
-      ? (mode === 'searching' ? 'Buscando...' : 'Conectando...')
-      : 'Buscar';
   }
 
   updateMetrics(status) {

@@ -5,140 +5,125 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
     <title>Peñículas Pro Max — Streaming P2P</title>
-    <style>
-        :root { --bg: #0a0a0a; --accent: #00ff88; --surface: #1a1a1a; --text: #e0e0e0; --error: #ff4444; }
-        .hidden { display: none !important; }
-        body { margin: 0; padding: 20px; background: var(--bg); color: var(--text); font-family: system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; box-sizing: border-box; }
-        .controls { background: var(--surface); padding: 15px; border-radius: 8px; display: flex; gap: 10px; z-index: 10; box-shadow: 0 4px 15px rgba(0,0,0,0.5); flex-wrap: wrap; }
-        .input-group { display: flex; gap: 10px; flex: 1; min-width: 300px; }
-        input { flex: 1; padding: 10px; background: #000; border: 1px solid #333; color: var(--accent); border-radius: 4px; outline: none; font-family: monospace; transition: border-color 0.2s; }
-        input:focus { border-color: var(--accent); }
-        button { padding: 10px 20px; background: var(--accent); color: #000; border: none; border-radius: 4px; font-weight: bold; cursor: pointer; transition: 0.2s; white-space: nowrap; }
-        button:hover { opacity: 0.8; }
-        button:disabled { background: #444; color: #888; cursor: not-allowed; }
-        .status-bar { font-size: 0.85rem; margin-top: 10px; display: flex; justify-content: space-between; font-family: monospace; }
-        .metrics { color: #888; display: flex; gap: 15px; }
-        .sys-logs { color: var(--accent); }
-        .sys-logs.error { color: var(--error); }
-        .player-container { flex: 1; margin-top: 20px; border-radius: 8px; overflow: hidden; background: #000; position: relative; display: flex; align-items: center; justify-content: center; min-height: 0; }
-        .player-container video { width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; outline: none; pointer-events: auto; z-index: 2; }
-        .player-idle { position: absolute; color: #333; font-family: monospace; pointer-events: none; z-index: 0; }
-        .player-idle.hidden { display: none; }
-        .player-overlay { position: absolute; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center; text-align: center; padding: 24px; white-space: pre-line; font-family: monospace; font-size: 0.95rem; line-height: 1.5; pointer-events: none; background: rgba(0,0,0,0.75); color: var(--accent); }
-        .player-overlay.hidden { display: none; }
-        .player-overlay.error { color: var(--error); }
-        .player-overlay.loading { color: #aaa; }
-        .player-overlay.info { color: var(--accent); }
-        .player-container.player-active .player-idle { display: none; }
-        #video-mount { position: relative; z-index: 1; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; pointer-events: none; }
-        .player-toolbar { margin-top: 10px; padding: 10px 12px; background: var(--surface); border-radius: 8px; border: 1px solid #333; display: none; flex-wrap: wrap; gap: 10px; align-items: center; flex-shrink: 0; }
-        .player-toolbar.visible { display: flex; }
-        .player-toolbar-label { font-size: 0.75rem; color: #888; font-family: monospace; margin-right: 4px; }
-        .results-panel { margin-top: 12px; background: var(--surface); border-radius: 8px; padding: 12px; max-height: 340px; overflow: hidden; display: flex; flex-direction: column; flex-shrink: 0; }
-        .results-panel.hidden, .torrent-panel.hidden { display: none; }
-        .results-header, .torrent-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 0.85rem; color: #888; font-family: monospace; gap: 8px; }
-        .results-close, .torrent-back { background: none; border: none; color: #888; font-size: 1.2rem; cursor: pointer; padding: 0 6px; }
-        .results-close:hover, .torrent-back:hover { color: var(--text); }
-        .results-list, .torrent-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-        .result-item, .torrent-item { display: flex; align-items: center; gap: 12px; padding: 10px; background: #000; border: 1px solid #333; border-radius: 6px; cursor: pointer; transition: border-color 0.2s, background 0.2s; text-align: left; width: 100%; }
-        .result-item:hover, .torrent-item:hover { border-color: var(--accent); background: #111; }
-        .result-item:focus-visible, .torrent-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-        .result-poster { width: 44px; height: 66px; object-fit: cover; border-radius: 4px; background: #222; flex-shrink: 0; }
-        .result-poster.placeholder { display: flex; align-items: center; justify-content: center; color: #444; font-size: 0.65rem; font-family: monospace; }
-        .result-info, .torrent-info { flex: 1; min-width: 0; }
-        .result-title, .torrent-title { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .result-meta, .torrent-meta { font-size: 0.8rem; color: #888; margin-top: 4px; font-family: monospace; }
-        .result-seeds, .torrent-seeds { font-size: 0.75rem; color: var(--accent); margin-top: 4px; font-family: monospace; }
-        .torrent-panel { margin-top: 12px; background: var(--surface); border-radius: 8px; padding: 12px; max-height: 280px; overflow: hidden; display: flex; flex-direction: column; flex-shrink: 0; }
-        .torrent-badge { font-size: 0.7rem; padding: 2px 6px; border-radius: 4px; background: #222; color: var(--accent); font-family: monospace; flex-shrink: 0; }
-        .catalog-actions { display: flex; gap: 8px; margin-left: auto; }
-        .catalog-actions button { padding: 4px 10px; font-size: 0.75rem; }
-        .player-wrap { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; pointer-events: none; }
-        .player-wrap video { pointer-events: auto; }
-        .audio-picker { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: auto; }
-        .audio-picker.hidden { display: none; }
-        .audio-picker-label { font-size: 0.72rem; color: var(--accent); font-family: monospace; font-weight: bold; letter-spacing: 0.03em; width: 100%; }
-        .audio-track-btns { display: flex; flex-wrap: wrap; gap: 6px; }
-        .audio-track-btn { padding: 8px 12px; font-size: 0.8rem; background: #111; color: var(--text); border: 1px solid #444; border-radius: 4px; cursor: pointer; pointer-events: auto; font-family: system-ui, sans-serif; }
-        .audio-track-btn:hover { border-color: var(--accent); color: var(--accent); }
-        .audio-track-btn.active { background: var(--accent); color: #000; border-color: var(--accent); font-weight: bold; }
-        .audio-track-btn:disabled { opacity: 0.45; cursor: wait; }
-        .subtitle-sync { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; margin-top: 2px; }
-        .subtitle-sync-label { font-size: 0.68rem; color: #666; font-family: monospace; letter-spacing: 0.04em; }
-        .subtitle-sync-val { font-size: 0.75rem; color: var(--accent); font-family: monospace; min-width: 52px; }
-        .subtitle-sync-btn { padding: 6px 10px; font-size: 0.72rem; }
-        .unmute-btn { padding: 10px 18px; font-size: 0.95rem; background: #1a3a2a; color: var(--accent); border: 2px solid var(--accent); border-radius: 6px; cursor: pointer; font-weight: bold; pointer-events: auto; flex-shrink: 0; }
-        .unmute-btn.muted-flash { animation: pulse-audio 1.2s ease-in-out infinite; }
-        @keyframes pulse-audio { 0%, 100% { box-shadow: 0 0 0 0 rgba(0,255,136,0.5); } 50% { box-shadow: 0 0 0 8px rgba(0,255,136,0); } }
-        .torrent-audio-bar { margin-top: 10px; padding-top: 10px; border-top: 1px solid #333; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-        .torrent-audio-bar span { font-size: 0.75rem; color: #888; font-family: monospace; }
-        .torrent-audio-bar button { padding: 6px 12px; font-size: 0.75rem; background: #111; color: var(--text); border: 1px solid #444; border-radius: 4px; cursor: pointer; }
-        .torrent-audio-bar button.active { background: var(--accent); color: #000; border-color: var(--accent); }
-        .genre-bar { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-        .genre-bar span { font-size: 0.8rem; color: #888; font-family: monospace; }
-        .genre-btn { padding: 6px 12px; font-size: 0.75rem; background: #111; color: var(--text); border: 1px solid #333; }
-        .genre-btn:hover { border-color: var(--accent); color: var(--accent); }
-        .genre-btn.active { background: var(--accent); color: #000; border-color: var(--accent); }
-        #browse-btn.active, #latino-btn.active { box-shadow: 0 0 0 2px var(--accent); }
-        .title-es { font-size: 0.75rem; color: #666; margin-top: 2px; font-style: italic; }
-        .latino-badge { font-size: 0.65rem; padding: 2px 6px; border-radius: 4px; background: #1a3a2a; color: #00ff88; font-family: monospace; flex-shrink: 0; }
-        .yts-badge { font-size: 0.65rem; padding: 2px 6px; border-radius: 4px; background: #222; color: #888; font-family: monospace; flex-shrink: 0; }
-        #latino-btn { background: #1a3a2a; color: var(--accent); border: 1px solid var(--accent); }
-    </style>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/styles/app.css">
 </head>
 <body>
 
-    <div class="controls">
-        <div class="input-group">
-            <input type="text" id="search-input" placeholder="Buscar película (español o inglés)..." autocomplete="off">
-            <button id="search-btn">Buscar</button>
-            <button id="browse-btn" type="button">Populares</button>
-            <button id="latino-btn" type="button">Solo Español</button>
-        </div>
-        <div class="input-group">
-            <input type="text" id="magnet-input" placeholder="O pega un enlace magnet aquí..." autocomplete="off">
-            <button id="stream-btn">Reproducir magnet</button>
-        </div>
-    </div>
+    <div class="app">
 
-    <div class="genre-bar" id="genre-bar">
-        <span>Géneros:</span>
-    </div>
-    
-    <div class="status-bar">
-        <div class="sys-logs" id="sys-log">Sistema listo. Esperando instrucciones.</div>
-        <div class="metrics" id="metrics-display">
-            <span>Peers: <span id="peer-count">0</span></span>
-            <span>Bajada: <span id="dl-speed">0 B/s</span></span>
-            <span>Subida: <span id="ul-speed">0 B/s</span></span>
-        </div>
-    </div>
-
-    <div id="results-panel" class="results-panel hidden">
-        <div class="results-header">
-            <span id="results-title">Elige un título</span>
-            <div class="catalog-actions">
-                <button id="load-more-btn" type="button" class="hidden">Cargar más</button>
-                <button id="results-close" class="results-close" type="button" aria-label="Cerrar resultados">×</button>
+        <!-- ============ Header ============ -->
+        <header class="app-header">
+            <div class="header-start">
+                <button id="menu-btn" class="icon-btn" type="button" aria-label="Menú">
+                    <svg viewBox="0 0 24 24"><path d="M3 6h18v2H3V6zm0 5h18v2H3v-2zm0 5h18v2H3v-2z"/></svg>
+                </button>
+                <a class="brand" href="/">
+                    <svg viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#00ff88"/><polygon points="12,8 24,16 12,24" fill="#0a0a0a"/></svg>
+                    <span>Peñículas <span class="brand-pro">Pro Max</span></span>
+                </a>
             </div>
+
+            <div class="search-form" role="search">
+                <input type="text" id="search-input" placeholder="Buscar película (español o inglés)..." autocomplete="off">
+                <button id="search-btn" class="search-submit" type="button" aria-label="Buscar">
+                    <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.49 4.49 0 0 1 9.5 14z"/></svg>
+                </button>
+            </div>
+
+            <div class="header-actions">
+                <button id="magnet-toggle" class="icon-btn" type="button" aria-label="Reproducir enlace magnet" title="Reproducir enlace magnet">
+                    <svg viewBox="0 0 24 24"><path d="M17 3h4v6h-4V7h-2v7a5 5 0 0 1-10 0V7H3V3h4v4h2v7a3 3 0 0 0 6 0V7h2V3zM3 3v4h4V3H3zm14 0v4h4V3h-4z"/></svg>
+                </button>
+            </div>
+        </header>
+
+        <div class="app-body">
+
+            <!-- ============ Sidebar ============ -->
+            <aside class="app-sidebar" id="app-sidebar">
+                <button id="browse-btn" class="side-item" type="button">
+                    <svg viewBox="0 0 24 24"><path d="M13.5 0.67s0.74 2.65 0.74 4.8c0 2.06-1.35 3.73-3.41 3.73-2.07 0-3.63-1.67-3.63-3.73l0.03-0.36C5.21 7.51 4 10.62 4 14c0 4.42 3.58 8 8 8s8-3.58 8-8C20 8.61 17.41 3.8 13.5 0.67zM11.71 19c-1.78 0-3.22-1.4-3.22-3.14 0-1.62 1.05-2.76 2.81-3.12 1.77-0.36 3.6-1.21 4.62-2.58 0.39 1.29 0.59 2.65 0.59 4.04 0 2.65-2.15 4.8-4.8 4.8z"/></svg>
+                    Populares
+                </button>
+                <button id="latino-btn" class="side-item" type="button">
+                    <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/></svg>
+                    Solo Español
+                </button>
+
+                <div class="side-divider"></div>
+
+                <nav id="genre-bar" aria-label="Géneros">
+                    <span class="side-title">Géneros</span>
+                </nav>
+            </aside>
+
+            <!-- ============ Main ============ -->
+            <main class="app-main">
+
+                <div id="magnet-panel" class="magnet-panel hidden">
+                    <input type="text" id="magnet-input" placeholder="Pega un enlace magnet aquí..." autocomplete="off">
+                    <button id="stream-btn" class="btn-primary" type="button">Reproducir</button>
+                </div>
+
+                <!-- Vista Home: catálogo -->
+                <section id="home-view">
+                    <div id="home-empty" class="home-empty">
+                        <svg viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#1a3a2a"/><polygon points="12,8 24,16 12,24" fill="#00ff88"/></svg>
+                        <h2>¿Qué quieres ver hoy?</h2>
+                        <p>Busca una película arriba, abre <b>Populares</b> o explora un género en el menú lateral.</p>
+                    </div>
+
+                    <div id="results-panel" class="results-panel hidden">
+                        <div class="results-header">
+                            <span id="results-title">Elige un título</span>
+                            <div class="catalog-actions">
+                                <button id="load-more-btn" type="button" class="btn-ghost hidden">Cargar más</button>
+                                <button id="results-close" class="results-close" type="button" aria-label="Cerrar resultados">×</button>
+                            </div>
+                        </div>
+                        <ul id="results-list" class="video-grid"></ul>
+                    </div>
+                </section>
+
+                <!-- Vista Watch: reproductor -->
+                <section id="watch-view" class="watch-view hidden">
+                    <div class="player-container">
+                        <div class="player-idle">TRANSMISIÓN OFFLINE</div>
+                        <div id="video-mount"></div>
+                    </div>
+
+                    <div class="watch-meta">
+                        <h1 id="watch-title" class="watch-title">Reproducción</h1>
+                        <div class="watch-stats" id="metrics-display">
+                            <span class="stat-badge">Peers <b id="peer-count">0</b></span>
+                            <span class="stat-badge">↓ <b id="dl-speed">0 B/s</b></span>
+                            <span class="stat-badge">↑ <b id="ul-speed">0 B/s</b></span>
+                        </div>
+                    </div>
+
+                    <div id="player-toolbar" class="player-toolbar" aria-label="Controles de audio y subtítulos"></div>
+                </section>
+
+                <!-- Modal: elegir calidad -->
+                <div id="torrent-panel" class="torrent-modal hidden">
+                    <div class="torrent-modal-backdrop" id="torrent-backdrop"></div>
+                    <div class="torrent-modal-card">
+                        <div class="torrent-header">
+                            <span id="torrent-title">Elige calidad y audio</span>
+                            <button id="torrent-back" class="torrent-back" type="button" aria-label="Cerrar">×</button>
+                        </div>
+                        <ul id="torrent-list" class="torrent-list"></ul>
+                    </div>
+                </div>
+
+            </main>
         </div>
-        <ul id="results-list" class="results-list"></ul>
     </div>
 
-    <div id="torrent-panel" class="torrent-panel hidden">
-        <div class="torrent-header">
-            <button id="torrent-back" class="torrent-back" type="button" aria-label="Volver a resultados">←</button>
-            <span id="torrent-title">Elige calidad y audio</span>
-        </div>
-        <ul id="torrent-list" class="torrent-list"></ul>
-    </div>
-
-    <div id="player-toolbar" class="player-toolbar" aria-label="Controles de audio"></div>
-
-    <div class="player-container">
-        <div class="player-idle">TRANSMISIÓN OFFLINE</div>
-        <div id="video-mount"></div>
-    </div>
+    <div id="sys-log" class="status-toast" role="status">Sistema listo.</div>
 
     <script type="module" src="/main.js"></script>
 </body>
