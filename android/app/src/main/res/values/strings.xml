@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Peñículas Pro Max</string>
+    <string name="title_activity_main">Peñículas Pro Max</string>
+    <string name="package_name">com.peniculas.promax</string>
+    <string name="custom_url_scheme">com.peniculas.promax</string>
+</resources>

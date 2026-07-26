@@ -19,6 +19,17 @@ export const SHARED_TRACKERS = [
   'wss://tracker.btorrent.xyz'
 ];
 
+/** Trackers compatibles con WebTorrent en navegador/WebView (WebRTC + HTTP/WSS). */
+export const BROWSER_TRACKERS = [
+  'wss://tracker.openwebtorrent.com',
+  'wss://tracker.webtorrent.dev',
+  'wss://tracker.btorrent.xyz',
+  'https://tracker.opentrackr.org:1337/announce',
+  'http://tracker.opentrackr.org:1337/announce',
+  'https://tracker.torrent.eu.org:451/announce',
+  'https://tracker.dler.org:6969/announce'
+];
+
 export function enrichMagnet(magnet, hash) {
   let uri = magnet?.trim() || `magnet:?xt=urn:btih:${hash}`;
   if (!uri.includes('xt=urn:btih')) {
@@ -35,9 +46,9 @@ export function enrichMagnet(magnet, hash) {
 
 export function isValidTorrentBuffer(buf) {
   if (!buf || buf.length < 68) return false;
-  // Archivos .torrent válidos son bencode y empiezan con 'd' (diccionario)
   if (buf[0] !== 0x64) return false;
-  const head = buf.slice(0, 64).toString('latin1');
+  const slice = buf.subarray ? buf.subarray(0, 64) : buf.slice(0, 64);
+  const head = typeof slice === 'string' ? slice : new TextDecoder('latin1').decode(slice);
   return head.includes('4:info') || head.includes('8:announce');
 }
 

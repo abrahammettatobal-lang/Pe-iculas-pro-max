@@ -20,21 +20,57 @@ import { isOpenSubtitlesConfigured } from './sources/opensubtitles.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3001;
+const isMobileRuntime = Boolean(process.env.DATADIR);
 const VIDEO_EXTS = ['.mp4', '.mkv', '.webm', '.avi', '.mov', '.m4v'];
 
+function mobileLog(msg) {
+  if (!isMobileRuntime) return;
+  try {
+    fs.appendFileSync(
+      path.join(process.env.DATADIR || '.', 'boot.log'),
+      `[${new Date().toISOString()}] ${msg}\n`
+    );
+  } catch {
+    // ignore
+  }
+}
+
 const app = express();
-const client = new WebTorrent({
-  tracker: true,
-  dht: true,
-  lsd: true,
-  utp: true,
-  webSeeds: true,
-  maxConns: 80
-});
+let client = null;
+
+function getClient() {
+  if (client) return client;
+  client = new WebTorrent({
+    tracker: true,
+    dht: true,
+    lsd: !isMobileRuntime,
+    utp: false,
+    webSeeds: true,
+    natUpnp: false,
+    natPmp: false,
+    maxConns: isMobileRuntime ? 80 : 80
+  });
+  client.on('error', (err) => {
+    console.error('[webtorrent]', err.message);
+    mobileLog(`WebTorrent error: ${err.message}`);
+  });
+  return client;
+}
 const torrents = new Map();
 const pending = new Set();
 
 app.use(express.json({ limit: '4kb' }));
+
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
 
 function parseInfoHash(magnet) {
   const match = magnet.match(/btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
@@ -124,7 +160,8 @@ function torrentStatus(torrent) {
     subtitleFiles,
     downloadedHeadBytes: startupBytes,
     startupBytes,
-    canStream: startupBytes >= 256 * 1024
+    canStream: startupBytes >= 256 * 1024 || downloadedBytes >= 256 * 1024,
+    paused: Boolean(torrent.paused)
   };
 }
 
@@ -334,6 +371,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     engine: 'node-webtorrent',
+    port: Number(process.env.PORT) || null,
     features: {
       latinoBrowse: true,
       apibay: true,
@@ -371,7 +409,7 @@ app.post('/api/torrent', async (req, res) => {
   pending.add(hash);
 
   try {
-    const torrent = await addTorrent(client, { magnet, hash });
+    const torrent = await addTorrent(getClient(), { magnet, hash });
     pending.delete(torrent.infoHash.toLowerCase());
     torrents.set(torrent.infoHash.toLowerCase(), torrent);
 
@@ -427,6 +465,7 @@ app.post('/api/torrent/:hash/reannounce', (req, res) => {
     return;
   }
   try {
+    torrent.resume?.();
     torrent.reannounce?.();
     res.json({ ok: true, peers: torrent.numPeers, progress: torrent.progress });
   } catch (err) {
@@ -479,9 +518,12 @@ function bindVideoStreaming(torrent) {
   const videoFile = pickVideoFile(torrent.files);
   prepareVideoForStreaming(torrent, videoFile);
   if (videoFile?.length) {
-    const headLen = Math.min(videoFile.length - 1, 4 * 1024 * 1024);
+    const headLen = Math.min(videoFile.length - 1, 8 * 1024 * 1024);
     prioritizeRange(torrent, videoFile, 0, headLen);
   }
+  torrent.resume?.();
+  torrent.reannounce?.();
+  setTimeout(() => torrent.reannounce?.(), 3000);
 }
 
 function prioritizeRange(torrent, file, start, end) {
@@ -803,13 +845,33 @@ app.use((err, _req, res, _next) => {
   }
 });
 
-client.on('error', (err) => {
-  console.error('[webtorrent]', err.message);
-});
-
-app.listen(PORT, () => {
-  console.log(`Stream bridge running on http://localhost:${PORT}`);
+const listenHost = isMobileRuntime ? '127.0.0.1' : '0.0.0.0';
+const listenPort = isMobileRuntime ? 0 : Number(PORT);
+const server = app.listen(listenPort, listenHost, () => {
+  const bound = server.address();
+  const actualPort = typeof bound === 'object' && bound ? bound.port : listenPort;
+  if (isMobileRuntime) {
+    process.env.PORT = String(actualPort);
+    try {
+      const { channel } = require('bridge');
+      channel.send('server-ready', { ok: true, port: actualPort, host: listenHost });
+    } catch {
+      // bridge optional during desktop tests
+    }
+  }
+  console.log(`Stream bridge running on http://${listenHost}:${actualPort}`);
   console.log('Routes: /api/health /api/search /api/browse /api/torrent /api/torrent/:hash/subtitles');
+  mobileLog(`HTTP escuchando en ${listenHost}:${actualPort}`);
+
+  if (isMobileRuntime) {
+    try {
+      getClient();
+      mobileLog('WebTorrent iniciado');
+    } catch (err) {
+      mobileLog(`WebTorrent falló al iniciar: ${err?.message || err}`);
+    }
+  }
+
   if (!isOpenSubtitlesConfigured()) {
     console.warn('[subtitles] OPENSUBTITLES_API_KEY no configurada — solo subs del torrent');
   }
@@ -828,6 +890,16 @@ app.listen(PORT, () => {
   }, 45000);
 });
 
+server.on('error', (err) => {
+  console.error('[server] listen failed:', err.message);
+  mobileLog(`HTTP error: ${err?.code || 'ERR'} ${err.message}`);
+});
+
+if (!isMobileRuntime) {
+  getClient();
+}
+
 process.on('SIGINT', () => {
-  client.destroy(() => process.exit(0));
+  if (client) client.destroy(() => process.exit(0));
+  else process.exit(0);
 });

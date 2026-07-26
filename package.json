@@ -10,16 +10,28 @@
     "dev": "concurrently -n server,vite -c blue,green \"node --watch server/index.js\" \"vite\"",
     "build": "vite build",
     "preview": "concurrently -n server,vite -c blue,green \"node server/index.js\" \"vite preview\"",
-    "start": "node server/index.js"
+    "start": "node server/index.js",
+    "build:mobile-server": "node scripts/build-mobile-server.mjs",
+    "cap:sync": "npm run build && npm run build:mobile-server && npx cap sync android",
+    "android:open": "npx cap open android",
+    "android:apk": "npm run cap:sync && powershell -ExecutionPolicy Bypass -File scripts/android-apk.ps1"
   },
   "dependencies": {
-    "express": "^5.1.0",
+    "@capacitor/android": "^7.6.8",
+    "@capacitor/app": "^7.1.2",
+    "@capacitor/core": "^7.6.8",
+    "capacitor-nodejs": "https://github.com/hampoelz/capacitor-nodejs/releases/download/v1.0.0-beta.9/capacitor-nodejs.tgz",
+    "esbuild": "^0.28.1",
+    "express": "^4.21.2",
+    "fflate": "^0.8.3",
     "ffmpeg-static": "^5.3.0",
     "hls.js": "^1.6.16",
     "webtorrent": "^2.5.19"
   },
   "devDependencies": {
+    "@capacitor/cli": "^7.6.8",
     "concurrently": "^9.2.0",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vite-plugin-node-polyfills": "^0.28.0"
   }
 }

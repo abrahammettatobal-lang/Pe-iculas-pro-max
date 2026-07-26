@@ -30,3 +30,11 @@ desktop.ini
 
 # Cobertura y tests
 coverage/
+
+# Android / Capacitor
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+*.apk
+*.aab

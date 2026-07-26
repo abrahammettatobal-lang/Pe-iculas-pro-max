@@ -1,5 +1,19 @@
 import { makeMagnet } from './trackers.js';
 import { parseRoute, routePath } from './router.js';
+import {
+  apiUrl,
+  appApiFetch,
+  ensureMobileBackend,
+  getRuntimeMode,
+  getServerUrl,
+  isNativeApp,
+  isStandaloneApp,
+  isWebBrowser,
+  needsServerSetup,
+  normalizeServerInput,
+  setServerUrl,
+  waitForDevBackend
+} from './api-config.js';
 
 const QUALITY_ORDER = { '2160p': 4, '1080p': 3, '720p': 2, '480p': 1, '3D': 0 };
 
@@ -70,13 +84,89 @@ class P2PStreamController {
       torrentTitle: document.getElementById('torrent-title'),
       torrentBack: document.getElementById('torrent-back'),
       genreBar: document.getElementById('genre-bar'),
-      mountPoint: document.getElementById('video-mount')
+      mountPoint: document.getElementById('video-mount'),
+      serverSetup: document.getElementById('server-setup'),
+      serverUrlInput: document.getElementById('server-url-input'),
+      serverSaveBtn: document.getElementById('server-save-btn'),
+      serverSettingsBtn: document.getElementById('server-settings-btn')
     };
 
+    this._booted = false;
+
     this.bindEvents();
+    this.ui.serverSetup?.classList.add('hidden');
+
+    if (needsServerSetup()) {
+      this.showServerSetup();
+    } else {
+      void this.bootApp();
+    }
+  }
+
+  async bootApp() {
+    if (this._booted) return;
+    this._booted = true;
+
+    const mode = getRuntimeMode();
+    console.info('[Peñículas] modo:', mode, isWebBrowser() ? '(navegador)' : '(app nativa)');
+
+    if (isWebBrowser()) {
+      const ready = await waitForDevBackend();
+      if (!ready) {
+        this.log('Backend en :3001 no responde. ¿npm run dev activo?', true);
+      } else {
+        this.log('Modo navegador · backend OK');
+      }
+    }
+
     this.initRouter();
-    this.checkServer();
-    this.loadGenres();
+    void this.checkServer();
+    void this.loadGenres();
+  }
+
+  showServerSetup() {
+    const modal = this.ui.serverSetup;
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    const saved = getServerUrl();
+    if (saved && this.ui.serverUrlInput) this.ui.serverUrlInput.value = saved;
+  }
+
+  hideServerSetup() {
+    this.ui.serverSetup?.classList.add('hidden');
+  }
+
+  async saveServerUrl() {
+    const raw = this.ui.serverUrlInput?.value || '';
+    const url = normalizeServerInput(raw);
+    if (!url) {
+      this.log('Introduce la URL del servidor.', true);
+      return;
+    }
+
+    setServerUrl(url);
+    this.ui.serverSaveBtn.disabled = true;
+
+    try {
+      const res = await fetch(apiUrl('/api/health'));
+      if (!res.ok) throw new Error('offline');
+      this.hideServerSetup();
+      if (!this._booted) {
+        void this.bootApp();
+      } else {
+        window.location.reload();
+      }
+      this.log('Servidor conectado.');
+    } catch {
+      setServerUrl('');
+      this.log('No se pudo conectar. ¿npm start activo y URL correcta?', true);
+    } finally {
+      this.ui.serverSaveBtn.disabled = false;
+    }
+  }
+
+  apiFetch(path, options) {
+    return appApiFetch(path, options);
   }
 
   initRouter() {
@@ -119,8 +209,8 @@ class P2PStreamController {
           await this.playFromHash(route.hash);
           break;
         default:
-          // Home: mostrar catálogo popular directamente
-          await this.browseCatalog({ fromRoute: true });
+          this.showHomeView();
+          this.hideResults();
           break;
       }
     } catch (err) {
@@ -145,10 +235,10 @@ class P2PStreamController {
     this.log(`Cargando género: ${label}...`);
     try {
       await this.loadBrowsePage(true);
-      this.setUIState(false);
     } catch (err) {
       this.hideResults();
       this.log(err.message, true);
+    } finally {
       this.setUIState(false);
     }
   }
@@ -160,22 +250,22 @@ class P2PStreamController {
   }
 
   bindEvents() {
-    this.ui.searchBtn.addEventListener('click', () => this.executeSearch());
-    this.ui.browseBtn.addEventListener('click', () => this.browseCatalog());
-    this.ui.latinoBtn.addEventListener('click', () => this.browseLatinoCatalog());
-    this.ui.streamBtn.addEventListener('click', () => {
+    this.ui.searchBtn?.addEventListener('click', () => this.executeSearch());
+    this.ui.browseBtn?.addEventListener('click', () => this.browseCatalog());
+    this.ui.latinoBtn?.addEventListener('click', () => this.browseLatinoCatalog());
+    this.ui.streamBtn?.addEventListener('click', () => {
       this.playbackProfile = null;
       this.processMagnet(this.ui.magnetInput.value.trim());
     });
 
-    this.ui.searchInput.addEventListener('keypress', (e) => {
+    this.ui.searchInput?.addEventListener('keypress', (e) => {
       if (e.key === 'Enter') this.executeSearch();
     });
 
-    this.ui.resultsClose.addEventListener('click', () => this.hideResults());
-    this.ui.torrentBack.addEventListener('click', () => this.hideTorrentPicker());
+    this.ui.resultsClose?.addEventListener('click', () => this.hideResults());
+    this.ui.torrentBack?.addEventListener('click', () => this.hideTorrentPicker());
     this.ui.torrentBackdrop?.addEventListener('click', () => this.hideTorrentPicker());
-    this.ui.loadMoreBtn.addEventListener('click', () => this.loadMoreBrowse());
+    this.ui.loadMoreBtn?.addEventListener('click', () => this.loadMoreBrowse());
 
     this.ui.magnetToggle?.addEventListener('click', () => {
       const panel = this.ui.magnetPanel;
@@ -184,6 +274,12 @@ class P2PStreamController {
       this.ui.magnetToggle.classList.toggle('active', !panel.classList.contains('hidden'));
       if (!panel.classList.contains('hidden')) this.ui.magnetInput?.focus();
     });
+
+    this.ui.serverSaveBtn?.addEventListener('click', () => this.saveServerUrl());
+    this.ui.serverUrlInput?.addEventListener('keypress', (e) => {
+      if (e.key === 'Enter') this.saveServerUrl();
+    });
+    this.ui.serverSettingsBtn?.addEventListener('click', () => this.showServerSetup());
 
     this.ui.menuBtn?.addEventListener('click', () => {
       document.body.classList.toggle('sidebar-toggled');
@@ -259,8 +355,8 @@ class P2PStreamController {
         this._genreButtons.set(genre.id, btn);
         this.ui.genreBar.appendChild(btn);
       }
-    } catch {
-      // géneros opcionales si el backend está desactualizado
+    } catch (err) {
+      this.log(`No se cargaron géneros: ${err.message}`, true);
     }
   }
 
@@ -288,10 +384,10 @@ class P2PStreamController {
 
     try {
       await this.loadBrowsePage(true);
-      this.setUIState(false);
     } catch (err) {
       this.hideResults();
       this.log(err.message, true);
+    } finally {
       this.setUIState(false);
     }
   }
@@ -471,14 +567,18 @@ class P2PStreamController {
     if (this.activeTorrentName) params.set('release', this.activeTorrentName);
     if (this.preferSpanish) params.set('preferEs', '1');
     const qs = params.toString();
-    return `/api/torrent/${hash}/subtitles${qs ? `?${qs}` : ''}`;
+    return apiUrl(`/api/torrent/${hash}/subtitles${qs ? `?${qs}` : ''}`);
   }
 
   buildSubtitleTrackUrl(baseUrl, offset = this.subtitleOffset) {
-    const url = new URL(baseUrl, window.location.origin);
+    if (baseUrl.startsWith('blob:')) return baseUrl;
+    const absolute = apiUrl(baseUrl);
+    const url = absolute.startsWith('http')
+      ? new URL(absolute)
+      : new URL(absolute, window.location.origin);
     if (Math.abs(offset) >= 0.05) url.searchParams.set('offset', offset.toFixed(2));
     url.searchParams.set('t', String(Date.now()));
-    return `${url.pathname}${url.search}`;
+    return isNativeApp() ? url.href : `${url.pathname}${url.search}`;
   }
 
   mountSubtitleTracks(video, tracks, activeId) {
@@ -529,7 +629,7 @@ class P2PStreamController {
     }
   }
 
-  adjustSubtitleOffset(video, hash, delta) {
+  async adjustSubtitleOffset(video, hash, delta) {
     if (!this.subtitleTracks?.length) return;
     this.subtitleOffset = Math.round((this.subtitleOffset + delta) * 10) / 10;
     this.saveSubtitleOffset(hash, this.subtitleOffset);
@@ -664,7 +764,7 @@ class P2PStreamController {
     if (this.activeHash !== hash || !video) return;
 
     try {
-      const res = await fetch(this.buildSubtitleQuery(hash));
+      const res = await this.apiFetch(this.buildSubtitleQuery(hash));
       if (!res.ok || this.activeHash !== hash) return;
 
       const data = await res.json();
@@ -706,8 +806,29 @@ class P2PStreamController {
   }
 
   async checkServer() {
+    if (isStandaloneApp()) {
+      this.log('Iniciando motor P2P integrado...');
+      let tick = 0;
+      const progressTimer = setInterval(() => {
+        tick += 1;
+        this.log(`Esperando motor P2P… (${tick})`);
+      }, 2500);
+
+      try {
+        await ensureMobileBackend(60000, () => {});
+        clearInterval(progressTimer);
+        const res = await this.apiFetch('/api/health');
+        const data = await res.json();
+        const subHint = data.features?.openSubtitles ? ' · subtítulos OpenSubtitles' : '';
+        this.log(`Motor P2P listo (${data.engine}) — descarga TCP/UDP en el teléfono${subHint}.`);
+      } catch (err) {
+        clearInterval(progressTimer);
+        this.log(err.message, true);
+      }
+      return;
+    }
     try {
-      const res = await fetch('/api/health');
+      const res = await this.apiFetch('/api/health');
       if (!res.ok) throw new Error('offline');
       const data = await res.json();
       if (!data.features?.latinoBrowse) {
@@ -716,9 +837,9 @@ class P2PStreamController {
       }
       const aacHint = data.features?.aacTranscode ? ' · conversión AAC activa' : '';
       const subHint = data.features?.openSubtitles ? ' · subtítulos automáticos' : '';
-      this.log(`Puente Node activo. Catálogo español e inglés${aacHint}${subHint}.`);
+      this.log(`Modo navegador · catálogo español e inglés${aacHint}${subHint}.`);
     } catch {
-      this.log('Backend offline — ejecuta: npm run dev', true);
+      this.log('Backend offline — ejecuta: npm run dev y abre http://localhost:5173', true);
     }
   }
 
@@ -783,20 +904,45 @@ class P2PStreamController {
     this._logTimer = setTimeout(() => el.classList.remove('visible'), isError ? 6000 : 4000);
   }
 
-  async fetchJson(url) {
-    const res = await fetch(url);
-    const contentType = res.headers.get('content-type') ?? '';
-
-    if (!contentType.includes('application/json')) {
-      throw new Error('Backend desactualizado u offline. Cierra terminales y ejecuta: npm run dev');
+  async fetchJson(url, { retries = 2 } = {}) {
+    if (isNativeApp()) {
+      await ensureMobileBackend().catch(() => {});
+    } else if (isWebBrowser()) {
+      await waitForDevBackend(8000);
     }
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `Request failed (${res.status})`);
+    let lastError;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      try {
+        const res = await this.apiFetch(url, { headers: { Accept: 'application/json' } });
+        const contentType = res.headers.get('content-type') ?? '';
+
+        if (!contentType.includes('application/json')) {
+          const preview = await res.text().catch(() => '');
+          throw new Error(
+            preview?.includes('Unexpected end of stream')
+              ? 'Servidor local desconectado.'
+              : 'Backend offline. Usa http://localhost:5173 con npm run dev'
+          );
+        }
+
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.error || `Request failed (${res.status})`);
+        }
+
+        return res.json();
+      } catch (err) {
+        lastError = err;
+        if (attempt < retries && isWebBrowser()) {
+          await waitForDevBackend(5000);
+          continue;
+        }
+        throw err;
+      }
     }
 
-    return res.json();
+    throw lastError;
   }
 
   async fetchYtsMovies(query) {
@@ -836,10 +982,10 @@ class P2PStreamController {
         `${movies.length} resultado(s) · ${latinoCount} ES · ${ytsCount} EN`
       );
       this.log(`${latinoCount} en español/latino + ${ytsCount} en inglés (YTS). Ordenados por seeds.`);
-      this.setUIState(false);
     } catch (err) {
       this.hideResults();
       this.log(err.message, true);
+    } finally {
       this.setUIState(false);
     }
   }
@@ -858,10 +1004,10 @@ class P2PStreamController {
 
     try {
       await this.loadBrowsePage(true);
-      this.setUIState(false);
     } catch (err) {
       this.hideResults();
       this.log(err.message, true);
+    } finally {
       this.setUIState(false);
     }
   }
@@ -880,10 +1026,10 @@ class P2PStreamController {
 
     try {
       await this.loadBrowsePage(true);
-      this.setUIState(false);
     } catch (err) {
       this.hideResults();
       this.log(err.message, true);
+    } finally {
       this.setUIState(false);
     }
   }
@@ -963,7 +1109,7 @@ class P2PStreamController {
     const hash = this.parseInfoHash(magnet);
     if (!hash) throw new Error('Enlace magnet inválido');
 
-    const addRes = await fetch('/api/torrent', {
+    const addRes = await this.apiFetch('/api/torrent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ magnet })
@@ -993,7 +1139,7 @@ class P2PStreamController {
     const deadline = Date.now() + 120000;
 
     while (Date.now() < deadline) {
-      const res = await fetch(`/api/torrent/${hash}`);
+      const res = await this.apiFetch(`/api/torrent/${hash}`);
 
       if (res.status === 202) {
         await new Promise((r) => setTimeout(r, 1000));
@@ -1018,20 +1164,24 @@ class P2PStreamController {
         
         // Actualizar métricas de conexión en tiempo real
         this.updateMetrics(status);
-        const pct = Math.round((status.progress ?? 0) * 100);
         const headBytes = status.startupBytes ?? status.downloadedHeadBytes ?? 0;
+        const dlSpeed = status.downloadSpeed ?? 0;
+        const pct = Math.round((status.progress ?? 0) * 100);
         const peers = status.peers ?? 0;
-        
+
         this.setPlayerOverlay(
-          `Conectando… ${pct}% · ${this.formatBytes(headBytes)} del inicio · ${peers} peers`,
-          peers === 0 ? 'loading' : 'info'
+          `Conectando… ${pct}% · ${this.formatBytes(headBytes)} del inicio · ${peers} peers` +
+          (dlSpeed > 0 ? ` · ${this.formatBytes(dlSpeed)}/s` : ''),
+          peers === 0 && dlSpeed === 0 ? 'loading' : 'info'
         );
       }
 
       await new Promise((r) => setTimeout(r, 1000));
     }
 
-    throw new Error('Tiempo agotado esperando el torrent en el servidor.');
+    throw new Error(isStandaloneApp()
+      ? 'Tiempo agotado — prueba Populares (YTS) en MP4 720p/1080p.'
+      : 'Tiempo agotado esperando el torrent en el servidor.');
   }
 
   isSpanishTrack(track) {
@@ -1092,12 +1242,12 @@ class P2PStreamController {
   }
 
   buildStreamUrl(hash) {
-    return `/api/torrent/${hash}/stream`;
+    return apiUrl(`/api/torrent/${hash}/stream`);
   }
 
   buildPlayUrl(hash, audioTrack = 0) {
     const params = new URLSearchParams({ audio: String(audioTrack), t: String(Date.now()) });
-    return `/api/torrent/${hash}/play?${params}`;
+    return apiUrl(`/api/torrent/${hash}/play?${params}`);
   }
 
   async startAacPlayback(video, hash, status, audioTrack, { resumeAt = 0, btnsContainer = null } = {}) {
@@ -1221,7 +1371,7 @@ class P2PStreamController {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), ms);
     try {
-      return await fetch(url, { signal: ctrl.signal });
+      return await this.apiFetch(url, { signal: ctrl.signal });
     } finally {
       clearTimeout(timer);
     }
@@ -1404,7 +1554,9 @@ class P2PStreamController {
   }
 
   canStartStream(status = {}) {
-    return (status.startupBytes ?? status.downloadedHeadBytes ?? 0) >= this.minStreamBytes();
+    const head = status.startupBytes ?? status.downloadedHeadBytes ?? 0;
+    const total = status.downloadedBytes ?? 0;
+    return head >= this.minStreamBytes() || total >= this.minStreamBytes();
   }
 
   async tryDirectStreamFallback(video, hash) {
@@ -1495,11 +1647,20 @@ class P2PStreamController {
     } else {
       const fileName = (status.fileName || '').toLowerCase();
       if (fileName.endsWith('.mkv') || fileName.endsWith('.avi') || fileName.endsWith('.wmv')) {
-        this.log('Formato no nativo del navegador — si no carga, prueba otra calidad MP4.', true);
+        this.log('Formato no nativo — prueba una calidad MP4 (YTS/latino 720p).', true);
+      } else if (isStandaloneApp()) {
+        this.log('Descargando inicio del video en el dispositivo...');
       } else {
         this.log('Reproduciendo stream directo del archivo.');
       }
-      video.src = this.buildStreamUrl(hash);
+
+      const streamUrl = this.buildStreamUrl(hash);
+      if (!streamUrl) {
+        this.playbackBooting = false;
+        this.setPlayerOverlay('No se pudo iniciar el stream — espera más peers o prueba otra calidad.', 'error');
+        return false;
+      }
+      video.src = streamUrl;
       video.load();
       video.play().catch(() => {});
     }
@@ -1539,7 +1700,8 @@ class P2PStreamController {
 
     const resumeAt = video.currentTime || 0;
     const wasPaused = video.paused;
-    video.src = `${this.buildStreamUrl(this.activeHash)}?t=${Date.now()}`;
+    const streamUrl = `${this.buildStreamUrl(this.activeHash)}?t=${Date.now()}`;
+    video.src = streamUrl;
     video.load();
     video.addEventListener('loadedmetadata', () => {
       if (resumeAt > 1) {
@@ -1548,7 +1710,7 @@ class P2PStreamController {
     }, { once: true });
     if (!wasPaused) video.play().catch(() => {});
     this.loadSubtitles(video, this.activeHash).catch(() => {});
-    this.log('Stream reconectado tras reinicio del servidor.');
+    this.log(isStandaloneApp() ? 'Stream reconectado.' : 'Stream reconectado tras reinicio del servidor.');
   }
 
   async pollStatus(titleDisplay) {
@@ -1559,7 +1721,7 @@ class P2PStreamController {
       try {
         let res;
         try {
-          res = await fetch(`/api/torrent/${this.activeHash}`);
+          res = await this.apiFetch(`/api/torrent/${this.activeHash}`);
         } catch {
           this._backendFailCount += 1;
           if (this._backendFailCount === 1 || this._backendFailCount % 8 === 0) {
@@ -1623,6 +1785,9 @@ class P2PStreamController {
         }
 
         const pct = Math.round((status.progress ?? 0) * 100);
+        const headBytes = status.startupBytes ?? status.downloadedHeadBytes ?? 0;
+        const totalDl = status.downloadedBytes ?? 0;
+        const displayPct = pct > 0 ? pct : headBytes > 0 ? Math.max(1, Math.round((headBytes / Math.max(status.fileLength || 1, 1)) * 100)) : 0;
         const speed = this.formatBytes(status.downloadSpeed ?? 0);
         const peers = status.peers ?? 0;
 
@@ -1632,46 +1797,65 @@ class P2PStreamController {
         if (video && (this.playbackBooting || this.playbackStarted)) {
           this.clearPlayerOverlay();
         } else if (!this.playbackStarted && !this.playbackBooting) {
-          const headBytes = status.startupBytes ?? status.downloadedHeadBytes ?? 0;
           const minBytes = this.minStreamBytes();
           const waitingMs = this._startupWaitSince ? Date.now() - this._startupWaitSince : 0;
-          if (waitingMs > 30000 && peers > 0 && headBytes < minBytes) {
+          const dlSpeed = status.downloadSpeed ?? 0;
+
+          if (isStandaloneApp() && (dlSpeed > 0 || headBytes >= minBytes || totalDl >= minBytes)) {
             this.setPlayerOverlay(
-              'Este torrent no entrega el inicio del video\nPrueba otra calidad (720p/1080p YTS)',
+              `Descargando… ${displayPct}% · ${this.formatBytes(Math.max(headBytes, totalDl))} · ${this.formatBytes(dlSpeed)}/s`,
+              'info'
+            );
+          } else if (waitingMs > 45000 && peers === 0 && headBytes < minBytes && dlSpeed < 2048) {
+            this.setPlayerOverlay(
+              isStandaloneApp()
+                ? 'Sin fuentes activas\nPrueba Populares (YTS) en MP4 720p/1080p'
+                : 'Este torrent no entrega el inicio del video\nPrueba otra calidad (720p/1080p YTS)',
               'error'
             );
           } else {
             this.setPlayerOverlay(
-              `Conectando… ${pct}% · ${this.formatBytes(headBytes)} del inicio · ${peers} peers`,
-              peers === 0 ? 'loading' : 'info'
+              `${isStandaloneApp() ? 'Descargando' : 'Conectando'}… ${displayPct}% · ${this.formatBytes(Math.max(headBytes, totalDl))} · ${peers} peers` +
+              (dlSpeed > 0 ? ` · ${this.formatBytes(dlSpeed)}/s` : ''),
+              peers === 0 && dlSpeed === 0 ? 'loading' : 'info'
             );
           }
         } else if (hasFrames) {
           this.clearPlayerOverlay();
         }
 
-        if ((status.peers ?? 0) === 0 && (status.progress ?? 0) < 0.001) {
+        if ((status.peers ?? 0) === 0 && (status.progress ?? 0) < 0.005 && (status.downloadSpeed ?? 0) < 2048) {
           this._stallTicks += 1;
-          if (this._stallTicks === 25) {
-            this.log('Sin peers — buscando en trackers...', true);
-            fetch(`/api/torrent/${this.activeHash}/reannounce`, { method: 'POST' }).catch(() => {});
+          if (this._stallTicks === 20) {
+            this.log('Sin fuentes activas — buscando web seeds y trackers...', true);
+            this.apiFetch(`/api/torrent/${this.activeHash}/reannounce`, { method: 'POST' }).catch(() => {});
           }
-          if (this._stallTicks === 45) {
-            this.log('Este torrent no tiene fuentes activas. Prueba otra calidad o "Populares" (YTS).', true);
+          if (this._stallTicks === 50) {
+            this.log('Este torrent no tiene fuentes activas. Prueba Populares (YTS) en MP4.', true);
             this.setPlayerOverlay(
-              'Sin peers P2P — este release está muerto\nElige otra calidad o prueba Populares (YTS)',
+              'Sin fuentes de descarga\nElige Populares (YTS) · MP4 720p/1080p',
               'error'
             );
           }
+        } else {
+          this._stallTicks = 0;
         }
 
         if (status.ready && status.fileName && !this.playbackStarted && !this.playbackBooting) {
+          const canPlay = status.canStream || this.canStartStream(status);
+          if (!canPlay && isStandaloneApp()) {
+            if (status.paused) {
+              this.apiFetch(`/api/torrent/${this.activeHash}/reannounce`, { method: 'POST' }).catch(() => {});
+            }
+            // Esperar a tener buffer mínimo en móvil
+          } else {
           if (!this.activeMovie || !this.activeMovie.title) {
             this.activeMovie = this.deriveMovieFromTorrentName(status.name);
           }
           this.log(`Metadatos listos: ${status.fileName}. Iniciando reproductor...`);
           const ok = await this.startPlayback(this.activeHash, titleDisplay, status);
           if (!ok) this.playbackStarted = false;
+          }
         }
 
         if (status.progress >= 1) {
@@ -1688,8 +1872,8 @@ class P2PStreamController {
 
     this.showWatchView();
     if (this.ui.watchTitle) this.ui.watchTitle.textContent = titleDisplay;
-    this.log('Enviando magnet al puente Node...');
-    this.setPlayerOverlay('Conectando al swarm P2P...', 'loading');
+    this.log(isStandaloneApp() ? 'Iniciando descarga en el teléfono...' : 'Enviando magnet al puente Node...');
+    this.setPlayerOverlay(isStandaloneApp() ? 'Preparando descarga…' : 'Conectando al swarm P2P...', 'loading');
     this.setUIState(true);
     this.clearPeerWait();
     if (this.telemetryInterval) clearInterval(this.telemetryInterval);
@@ -1698,7 +1882,7 @@ class P2PStreamController {
     if (hash && !fromRoute) this.navigate({ type: 'watch', hash }, { replace: true });
 
     if (this.activeHash && this.activeHash !== hash) {
-      await fetch(`/api/torrent/${this.activeHash}`, { method: 'DELETE' }).catch(() => {});
+      await this.apiFetch(`/api/torrent/${this.activeHash}`, { method: 'DELETE' }).catch(() => {});
     }
 
     this.activeMagnet = magnetURI;
@@ -1710,26 +1894,27 @@ class P2PStreamController {
     this.activeHash = null;
 
     try {
+      await ensureMobileBackend();
       const status = await this.waitForTorrent(magnetURI);
       this.activeHash = status.hash;
       if (!this.activeMovie) {
         this.activeMovie = this.deriveMovieFromTorrentName(status.name);
       }
-      this.log(`Swarm conectado (TCP/UDP). ${titleDisplay}`);
+      this.log(isStandaloneApp() ? `Torrent añadido: ${titleDisplay}` : `Swarm conectado (TCP/UDP). ${titleDisplay}`);
       this.pollStatus(titleDisplay);
 
-      if (status.ready && status.fileName) {
+      if (status.ready && status.fileName && (status.canStream || !isStandaloneApp())) {
         await this.startPlayback(this.activeHash, titleDisplay, status);
       }
 
       this.peerWaitTimeout = setTimeout(async () => {
-        const res = await fetch(`/api/torrent/${this.activeHash}`);
+        const res = await this.apiFetch(`/api/torrent/${this.activeHash}`);
         if (!res.ok) return;
         const current = await res.json();
-        if (current.peers === 0 && current.progress < 0.01 && !this.playbackStarted) {
-          this.log('Sin peers aún. Sigue esperando o prueba otra versión.', true);
+        if (current.peers === 0 && current.progress < 0.01 && (current.downloadSpeed ?? 0) < 2048 && !this.playbackStarted) {
+          this.log('Sin fuentes aún. Prueba Populares (YTS) en MP4.', true);
         }
-      }, 30000);
+      }, 45000);
     } catch (err) {
       this.log(err.message, true);
       this.setUIState(false);
@@ -1737,10 +1922,9 @@ class P2PStreamController {
   }
 
   setUIState(isProcessing, mode = 'streaming') {
-    this.ui.searchBtn.disabled = isProcessing;
-    this.ui.browseBtn.disabled = isProcessing;
-    this.ui.latinoBtn.disabled = isProcessing;
-    this.ui.streamBtn.disabled = isProcessing && mode === 'streaming';
+    // Nunca bloquear navegación lateral (Populares / Latino / géneros)
+    this.ui.searchBtn && (this.ui.searchBtn.disabled = isProcessing && mode === 'searching');
+    this.ui.streamBtn && (this.ui.streamBtn.disabled = isProcessing && mode === 'streaming');
   }
 
   updateMetrics(status) {
@@ -1759,5 +1943,14 @@ class P2PStreamController {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  window.streamEngine = new P2PStreamController();
+  try {
+    window.streamEngine = new P2PStreamController();
+  } catch (err) {
+    console.error('[Peñículas] error al iniciar:', err);
+    const toast = document.getElementById('sys-log');
+    if (toast) {
+      toast.textContent = `Error al iniciar: ${err.message}`;
+      toast.className = 'status-toast visible error';
+    }
+  }
 });

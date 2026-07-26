@@ -1,18 +1,21 @@
 /* ============================================================
-   Peñículas Pro Max — UI estilo YouTube (dark + verde #00ff88)
+   Peñículas Pro Max — paleta del logo: carbón + teal neón,
+   azul acero y morado (PRO MAX)
    ============================================================ */
 
 :root {
-  --bg: #0a0a0a;
-  --surface: #1a1a1a;
-  --surface-2: #121212;
-  --surface-hover: #272727;
-  --border: #303030;
-  --accent: #00ff88;
-  --accent-dim: #1a3a2a;
-  --text: #e0e0e0;
-  --text-muted: #aaaaaa;
-  --error: #ff4444;
+  --bg: #0d0f14;
+  --surface: #171a21;
+  --surface-2: #12141a;
+  --surface-hover: #232833;
+  --border: #2b303c;
+  --accent: #2fd6a5;
+  --accent-dim: #14332c;
+  --accent-blue: #4a7dff;
+  --accent-purple: #9b5cf6;
+  --text: #e3e7ee;
+  --text-muted: #99a1b3;
+  --error: #ff5c5c;
   --header-h: 56px;
   --sidebar-w: 240px;
   --radius: 12px;
@@ -22,7 +25,7 @@
 
 * { box-sizing: border-box; }
 
-.hidden { display: none !important; }
+.hidden { display: none !important; pointer-events: none !important; }
 
 html, body {
   margin: 0;
@@ -114,7 +117,8 @@ button {
 }
 
 .brand svg { width: 30px; height: 30px; flex-shrink: 0; }
-.brand .brand-pro { color: var(--accent); }
+.brand .brand-pro { color: var(--accent-purple); }
+.brand img { width: 30px; height: 30px; flex-shrink: 0; border-radius: 50%; }
 
 /* Buscador pill central */
 
@@ -143,7 +147,7 @@ button {
   transition: border-color var(--transition);
 }
 
-.search-form input::placeholder { color: #717171; }
+.search-form input::placeholder { color: #6b7383; }
 .search-form input:focus { border-color: var(--accent); }
 
 .search-form .search-submit {
@@ -341,6 +345,12 @@ button {
 }
 
 .home-empty svg { width: 72px; height: 72px; fill: var(--accent); opacity: 0.85; }
+.home-empty-logo {
+  width: 110px;
+  height: 110px;
+  border-radius: 50%;
+  box-shadow: 0 0 32px rgba(47, 214, 165, 0.35), 0 0 64px rgba(155, 92, 246, 0.2);
+}
 .home-empty h2 { margin: 0; font-size: 1.35rem; font-weight: 600; color: var(--text); }
 .home-empty p { margin: 0; font-size: 0.95rem; max-width: 420px; line-height: 1.5; }
 
@@ -888,12 +898,12 @@ button {
   transition: background var(--transition);
 }
 
-.unmute-btn:hover { background: #234a35; }
+.unmute-btn:hover { background: #1b4a3d; }
 .unmute-btn.muted-flash { animation: pulse-audio 1.2s ease-in-out infinite; }
 
 @keyframes pulse-audio {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(0, 255, 136, 0.5); }
-  50% { box-shadow: 0 0 0 8px rgba(0, 255, 136, 0); }
+  0%, 100% { box-shadow: 0 0 0 0 rgba(47, 214, 165, 0.5); }
+  50% { box-shadow: 0 0 0 8px rgba(47, 214, 165, 0); }
 }
 
 .torrent-audio-bar {
@@ -930,7 +940,7 @@ button {
   max-width: min(560px, calc(100vw - 48px));
   padding: 11px 20px;
   border-radius: var(--radius-sm);
-  background: #212121;
+  background: #1c212b;
   border: 1px solid var(--border);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
   color: var(--text);
@@ -983,4 +993,74 @@ button {
   .video-grid { grid-template-columns: 1fr 1fr; }
   .header-actions .btn-ghost { display: none; }
   .watch-stats { width: 100%; }
+}
+
+/* ============ Config servidor (Android) ============ */
+
+.server-setup {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.85);
+  backdrop-filter: blur(6px);
+}
+
+.server-setup-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 24px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.server-setup-card h2 {
+  margin: 0 0 8px;
+  font-size: 1.2rem;
+}
+
+.server-setup-card p {
+  margin: 0 0 16px;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.server-setup-card label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.server-setup-card input {
+  width: 100%;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 0.9rem;
+  outline: none;
+}
+
+.server-setup-card input:focus { border-color: var(--accent); }
+
+.server-setup-hint {
+  font-size: 0.78rem !important;
+  margin-bottom: 18px !important;
+}
+
+.server-setup-card .btn-primary {
+  width: 100%;
+}
+
+.server-setup-card code {
+  font-size: 0.85em;
+  color: var(--accent);
 }
