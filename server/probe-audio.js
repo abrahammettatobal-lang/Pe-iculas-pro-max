@@ -110,21 +110,28 @@ export function pickBestAudioTrack(tracks, { preferSpanish = false, requested = 
   if (preferSpanish) {
     const tagged = tracks.find((t) => SPANISH_LANG.test(t.language));
     if (tagged) return tagged.audioIndex;
-    if (tracks.length >= 2) return 1;
+    if (tracks.length >= 2) return tracks[tracks.length - 1].audioIndex;
   } else {
     const english = tracks.find((t) => ENGLISH_LANG.test(t.language || ''));
     if (english) return english.audioIndex;
-    if (tracks.length >= 2) return 0;
+    if (tracks.length >= 2) return tracks[0].audioIndex;
   }
 
   return tracks[0].audioIndex;
 }
 
-export function formatTrackLabel(track) {
-  const lang = track.language || 'desconocido';
+export function formatTrackLabel(track, preferSpanish = false) {
+  const lang = track.language || '';
   const codec = (track.codec || '').split(' ')[0] || track.codec;
-  const isEs = SPANISH_LANG.test(lang);
-  const langLabel = isEs ? 'Español' : lang === 'eng' || lang === 'en' ? 'Inglés' : lang.toUpperCase();
+  let isEs = SPANISH_LANG.test(lang);
+  if (!isEs && preferSpanish && track.audioIndex >= 1) isEs = true;
+  const langLabel = isEs
+    ? 'Español'
+    : lang === 'eng' || lang === 'en'
+      ? 'Inglés'
+      : lang
+        ? lang.toUpperCase()
+        : `Pista ${track.audioIndex + 1}`;
   return `${langLabel} · ${codec}`;
 }
 
@@ -151,7 +158,7 @@ export async function probeAudioTracks(file, hash, { preferSpanish = false } = {
         index: t.audioIndex,
         language: t.language || null,
         codec: t.codec,
-        label: formatTrackLabel(t)
+        label: formatTrackLabel(t, preferSpanish)
       })),
       recommended,
       count: tracks.length

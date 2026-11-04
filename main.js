@@ -1,5 +1,6 @@
 import { makeMagnet } from './trackers.js';
 import { parseRoute, routePath } from './router.js';
+import { CustomVideoPlayer } from './player.js';
 import {
   apiUrl,
   appApiFetch,
@@ -16,6 +17,9 @@ import {
 } from './api-config.js';
 
 const QUALITY_ORDER = { '2160p': 4, '1080p': 3, '720p': 2, '480p': 1, '3D': 0 };
+
+/** Temporal: reproductor HTML5 con controles nativos del navegador */
+const USE_LEGACY_PLAYER = true;
 
 class P2PStreamController {
   constructor() {
@@ -42,7 +46,13 @@ class P2PStreamController {
     this._torrent404Count = 0;
     this._stallTicks = 0;
     this._backendFailCount = 0;
+    this._recoveringPlayback = false;
+    this._lastPrioritizeAt = 0;
+    this._lastPrioritizeTime = -1;
+    this._waitingRecoveryTimer = null;
+    this._waitingReloadTimer = null;
     this._streamReloadAtBytes = 0;
+    this._saveInProgress = false;
     this._startupWaitSince = 0;
     this._subtitlesLoaded = false;
     this.subtitleTracks = null;
@@ -73,6 +83,7 @@ class P2PStreamController {
       peers: document.getElementById('peer-count'),
       dl: document.getElementById('dl-speed'),
       ul: document.getElementById('ul-speed'),
+      dlProgress: document.getElementById('dl-progress'),
       resultsPanel: document.getElementById('results-panel'),
       resultsList: document.getElementById('results-list'),
       resultsTitle: document.getElementById('results-title'),
@@ -501,16 +512,21 @@ class P2PStreamController {
   async selectTorrent(movie, torrent) {
     this.hideAllPanels();
     const display = this.displayTitle(movie);
+    const wantsSpanish = this.wantsSpanishAudio(movie, torrent);
+    this.preferSpanish = wantsSpanish;
     this.activeMovie = {
       imdb: movie.imdb_code ?? null,
       title: movie.title,
       title_es: movie.title_es ?? null,
-      year: movie.year ?? null
+      year: movie.year ?? null,
+      runtime: movie.runtime ?? null
     };
+    const audioTrack = this.initialAudioTrack(torrent, wantsSpanish);
+    this.selectedAudioTrack = audioTrack;
     this.playbackProfile = {
-      // Modo passthrough: usar siempre el audio original del archivo.
-      transcodeAac: false,
-      audioTrack: 0
+      dualAudio: torrent.audio_channels === 'dual',
+      preferSpanish: wantsSpanish,
+      audioTrack
     };
     this.log(`Seleccionado: ${display.main} (${torrent.quality}, audio ${torrent.audio_channels}) — ${torrent.seeds} seeds.`);
     if (!this._handlingRoute) this.navigate({ type: 'watch', hash: torrent.hash });
@@ -581,6 +597,180 @@ class P2PStreamController {
     return isNativeApp() ? url.href : `${url.pathname}${url.search}`;
   }
 
+  getActivePlayer() {
+    return this.activePlayback?.player ?? null;
+  }
+
+  applyKnownDuration(player, status = null) {
+    if (!player) return;
+    const fromStatus = status?.durationSeconds ?? this.activePlayback?.status?.durationSeconds;
+    if (fromStatus && fromStatus > 0) {
+      player.setMediaDuration(fromStatus);
+      return;
+    }
+    const runtimeMin = this.activeMovie?.runtime;
+    if (runtimeMin && runtimeMin > 0) {
+      player.setMediaDuration(runtimeMin * 60);
+    }
+  }
+
+  isDownloadComplete(status = {}) {
+    return Boolean(
+      status.downloadComplete
+      || (status.progress ?? 0) >= 0.999
+      || ((status.fileLength ?? 0) > 0 && (status.downloadedBytes ?? 0) >= status.fileLength * 0.999)
+    );
+  }
+
+  waitSeeked(video, timeoutMs = 2000) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      video.addEventListener('seeked', () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+    });
+  }
+
+  async switchToDirectStream(video, resumeAt = 0) {
+    const hash = this.activeHash;
+    if (!hash || !video) return false;
+    if (video.src.includes('/stream') && !video.src.includes('aac=1')) return true;
+    if (this.needsTranscodedContainer(this.activePlayback?.status ?? {})) return false;
+
+    const wasPaused = video.paused;
+    const muted = video.muted;
+    const volume = video.volume;
+    const track = this.playbackProfile?.audioTrack ?? this.selectedAudioTrack ?? 0;
+    const preferSpanish = this.preferSpanish || this.playbackProfile?.preferSpanish;
+    const url = this.buildStreamUrl(hash, {
+      audioTrack: track,
+      probe: this.audioProbe,
+      preferSpanish,
+      status: this.activePlayback?.status
+    });
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        video.muted = muted;
+        video.volume = volume;
+        if (resumeAt > 0) {
+          try { video.currentTime = resumeAt; } catch { /* ignore */ }
+        }
+        if (!wasPaused) video.play().catch(() => {});
+        this.getActivePlayer()?.setDownloadComplete(true);
+        this.applyKnownDuration(this.getActivePlayer(), this.activePlayback?.status);
+        resolve(true);
+      };
+
+      video.addEventListener('loadedmetadata', done, { once: true });
+      video.addEventListener('canplay', done, { once: true });
+      video.src = url;
+      video.load();
+      setTimeout(done, 10000);
+    });
+  }
+
+  async handlePlayerSeek(time, duration) {
+    const video = this.activePlayback?.video;
+    const hash = this.activeHash;
+    const status = this.activePlayback?.status ?? {};
+    if (!video || !hash) return;
+
+    const target = Math.max(0, Math.min(duration, time));
+    const complete = this.isDownloadComplete(status);
+
+    if (!complete) {
+      await this.prioritizeTorrentSeek(hash, target, duration);
+    }
+
+    try {
+      video.currentTime = target;
+    } catch {
+      // ignore
+    }
+    await this.waitSeeked(video, 2000);
+  }
+
+  async onDownloadComplete(video, status) {
+    if (this.playbackBooting || !this.playbackStarted) return;
+
+    const player = this.getActivePlayer();
+    player?.setDownloadComplete(true);
+
+    const canUseDirectStream = !this.needsTranscodedContainer(status);
+
+    if (canUseDirectStream && (video?.src.includes('aac=1') || video?.src.includes('/play'))) {
+      const t = video.currentTime || 0;
+      this.log('Descarga completa — usando archivo directo del torrent.');
+      await this.switchToDirectStream(video, t);
+      this.setupAudioControls(video, this.activeHash, status, this.audioProbe);
+    } else {
+      this.log('Descarga completa — pulsa "Guardar en dispositivo" para conservar el archivo.');
+    }
+    this.updateSaveButton(status);
+    this.applyKnownDuration(this.getActivePlayer(), status);
+  }
+
+  async handleMidPlaybackError(video, hash, status) {
+    if (this._recoveringPlayback || !video || !hash) return;
+    this._recoveringPlayback = true;
+
+    const resumeAt = video.currentTime || 0;
+    const wasPaused = video.paused;
+    const muted = video.muted;
+    const volume = video.volume;
+
+    try {
+      if (this._noAudioInStream) {
+        if (this.tryNextAudioTrack(video, hash, status)) return;
+      }
+
+      if (video.src.includes('/play') || video.src.includes('aac=1')) {
+        this.log(`Reconectando stream en ${this.formatClock(resumeAt)}...`);
+        const track = this.playbackProfile?.audioTrack ?? this.selectedAudioTrack ?? 0;
+        const preferSpanish = this.preferSpanish || this.playbackProfile?.preferSpanish;
+        video.src = this.buildStreamUrl(hash, {
+          audioTrack: track,
+          probe: this.audioProbe,
+          preferSpanish,
+          status
+        });
+        video.load();
+        video.addEventListener('loadedmetadata', () => {
+          try {
+            if (resumeAt > 1) video.currentTime = resumeAt;
+          } catch { /* ignore */ }
+        }, { once: true });
+        video.muted = muted;
+        video.volume = volume;
+        if (!wasPaused) await video.play().catch(() => {});
+        return;
+      }
+
+      this.recoverVideoStream();
+    } finally {
+      setTimeout(() => { this._recoveringPlayback = false; }, 4000);
+    }
+  }
+
+  async fetchSubtitleVtt(url) {
+    const normalized = url.startsWith('/') ? url : `/${url}`;
+    const base = apiUrl(normalized);
+    const sep = base.includes('?') ? '&' : '?';
+    const res = await this.apiFetch(`${base}${sep}t=${Date.now()}`);
+    if (!res.ok) throw new Error('No se pudo cargar subtítulo');
+    return res.text();
+  }
+
+  buildPlayUrl(hash, audioTrack = 0) {
+    const params = new URLSearchParams({ audio: String(audioTrack), t: String(Date.now()) });
+    return apiUrl(`/api/torrent/${hash}/play?${params}`);
+  }
+
   mountSubtitleTracks(video, tracks, activeId) {
     video.querySelectorAll('track').forEach((el) => el.remove());
 
@@ -620,7 +810,12 @@ class P2PStreamController {
     if (!video || !tracks?.length) return;
     this.mountSubtitleTracks(video, tracks, activeId);
 
-    const activate = () => this.applySubtitleTrack(video, tracks, activeId, this.ui.playerToolbar?.querySelector('.subtitle-track-btns'));
+    const activate = () => this.applySubtitleTrack(
+      video,
+      tracks,
+      activeId,
+      this.ui.playerToolbar?.querySelector('.subtitle-track-btns')
+    );
     if (video.textTracks?.length) {
       activate();
     } else {
@@ -709,7 +904,7 @@ class P2PStreamController {
     syncVal.textContent = this.formatSubtitleOffset(this.subtitleOffset);
     sync.appendChild(syncVal);
 
-    for (const { label, delta } of [
+    for (const { label: btnLabel, delta } of [
       { label: '−5s', delta: -5 },
       { label: '−1s', delta: -1 },
       { label: '−0.5s', delta: -0.5 },
@@ -721,7 +916,7 @@ class P2PStreamController {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'audio-track-btn subtitle-sync-btn';
-      btn.textContent = label;
+      btn.textContent = btnLabel;
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -736,7 +931,7 @@ class P2PStreamController {
           this.log('Sincronía subtítulos restablecida.');
           return;
         }
-        this.adjustSubtitleOffset(video, hash, delta);
+        void this.adjustSubtitleOffset(video, hash, delta);
         syncVal.textContent = this.formatSubtitleOffset(this.subtitleOffset);
       });
       sync.appendChild(btn);
@@ -760,16 +955,30 @@ class P2PStreamController {
     video.addEventListener('addtrack', activate, { once: true });
   }
 
-  async loadSubtitles(video, hash) {
+  async loadSubtitles(video, hash, { retry = 0 } = {}) {
     if (this.activeHash !== hash || !video) return;
 
     try {
       const res = await this.apiFetch(this.buildSubtitleQuery(hash));
-      if (!res.ok || this.activeHash !== hash) return;
+      if (!res.ok || this.activeHash !== hash) {
+        if (retry < 8 && res.status === 404) {
+          await new Promise((r) => setTimeout(r, 2000));
+          return this.loadSubtitles(video, hash, { retry: retry + 1 });
+        }
+        return;
+      }
 
       const data = await res.json();
       const tracks = data.tracks ?? [];
-      if (!tracks.length || this.activeHash !== hash) return;
+      if (!tracks.length) {
+        if (retry < 8) {
+          await new Promise((r) => setTimeout(r, 2500));
+          return this.loadSubtitles(video, hash, { retry: retry + 1 });
+        }
+        return;
+      }
+
+      if (this.activeHash !== hash) return;
 
       this.subtitleTracks = tracks;
       this.subtitleOffset = this.loadSubtitleOffset(hash);
@@ -795,7 +1004,10 @@ class P2PStreamController {
         this.log(`${tracks.length} pista(s) de subtítulos disponibles.`);
       }
     } catch {
-      // subs opcionales
+      if (retry < 6) {
+        await new Promise((r) => setTimeout(r, 2500));
+        return this.loadSubtitles(video, hash, { retry: retry + 1 });
+      }
     }
   }
 
@@ -854,6 +1066,8 @@ class P2PStreamController {
   cleanup() {
     this.clearPeerWait();
     this.destroyHls();
+    this.activePlayback?.player?.destroy();
+    this.activePlayback = null;
     if (this._audioWatchInterval) clearInterval(this._audioWatchInterval);
     if (this.telemetryInterval) clearInterval(this.telemetryInterval);
   }
@@ -869,7 +1083,7 @@ class P2PStreamController {
     const container = this.ui.playerContainer;
     if (!container) return;
 
-    container.classList.add('player-active');
+    this.ui.playerContainer?.classList.add('player-active');
     if (this.ui.playerIdle) this.ui.playerIdle.classList.add('hidden');
 
     let overlay = container.querySelector('.player-overlay');
@@ -1013,6 +1227,7 @@ class P2PStreamController {
   }
 
   async browseLatinoCatalog({ fromRoute = false } = {}) {
+    this.preferSpanish = true;
     this.catalogMode = 'latino';
     this.setCatalogButtons('latino');
     if (!fromRoute) this.navigate({ type: 'latino' });
@@ -1236,44 +1451,232 @@ class P2PStreamController {
     }
   }
 
-  needsServerAudioControls(status = {}) {
-    void status;
-    return false;
+  wantsSpanishAudio(movie, torrent) {
+    return movie?.source === 'latino'
+      || torrent?.type === 'latino'
+      || torrent?.audio_channels === 'dual'
+      || torrent?.audio_channels === 'es'
+      || this.catalogMode === 'latino';
   }
 
-  buildStreamUrl(hash) {
-    return apiUrl(`/api/torrent/${hash}/stream`);
+  initialAudioTrack(torrent, wantsSpanish) {
+    if (wantsSpanish && torrent?.audio_channels === 'dual') return 1;
+    return 0;
   }
 
-  buildPlayUrl(hash, audioTrack = 0) {
-    const params = new URLSearchParams({ audio: String(audioTrack), t: String(Date.now()) });
-    return apiUrl(`/api/torrent/${hash}/play?${params}`);
+  availableAudioTrackIndices() {
+    if (this.audioProbe?.tracks?.length) {
+      return this.audioProbe.tracks.map((t) => t.index);
+    }
+    return [0];
+  }
+
+  normalizeAudioTrack(track) {
+    const indices = this.availableAudioTrackIndices();
+    if (indices.includes(track)) return track;
+    if (this.audioProbe?.recommended != null && indices.includes(this.audioProbe.recommended)) {
+      return this.audioProbe.recommended;
+    }
+    return indices[0] ?? 0;
+  }
+
+  needsTranscodedContainer(status = {}) {
+    const fileName = (status.fileName || '').toLowerCase();
+    return fileName.endsWith('.mkv') || fileName.endsWith('.avi') || fileName.endsWith('.wmv');
+  }
+
+  isBrowserAudioCodec(codec = '') {
+    const base = String(codec).toLowerCase().split(/[\s(/]/)[0];
+    return ['aac', 'mp3', 'opus', 'vorbis', 'mp2'].includes(base);
+  }
+
+  trackNeedsStreamAac(trackInfo) {
+    if (!trackInfo?.codec || trackInfo.codec === 'unknown') return false;
+    return !this.isBrowserAudioCodec(trackInfo.codec);
+  }
+
+  buildStreamUrl(hash, { audioTrack = 0, probe = null, preferSpanish = false, status = null } = {}) {
+    const tracks = probe?.tracks ?? this.audioProbe?.tracks ?? [];
+    const trackInfo = tracks.find((t) => t.index === audioTrack) ?? tracks[0];
+    const params = new URLSearchParams();
+    const wantsSpanish = preferSpanish || this.preferSpanish || this.playbackProfile?.preferSpanish;
+    const fileStatus = status ?? this.activePlayback?.status ?? {};
+    const needsAac = this.needsTranscodedContainer(fileStatus)
+      || (trackInfo && this.trackNeedsStreamAac(trackInfo))
+      || (wantsSpanish && probe?.fallback);
+
+    if (needsAac) {
+      params.set('aac', '1');
+      params.set('audio', String(trackInfo?.index ?? audioTrack));
+      if (wantsSpanish) params.set('lang', 'es');
+    }
+    params.set('t', String(Date.now()));
+    return apiUrl(`/api/torrent/${hash}/stream?${params}`);
+  }
+
+  buildDownloadUrl(hash) {
+    return apiUrl(`/api/torrent/${hash}/download?t=${Date.now()}`);
+  }
+
+  updateSaveButton(status = {}) {
+    const toolbar = this.ui.playerToolbar;
+    if (!toolbar || !this.activeHash) return;
+
+    let btn = toolbar.querySelector('.save-device-btn');
+    const ready = this.isDownloadComplete(status);
+
+    if (!ready) {
+      btn?.remove();
+      return;
+    }
+
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'save-device-btn';
+      btn.textContent = isStandaloneApp() ? '💾 Guardar en el teléfono' : '💾 Guardar en dispositivo';
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.saveToDevice();
+      });
+      toolbar.insertBefore(btn, toolbar.firstChild);
+    }
+
+    btn.disabled = this._saveInProgress;
+    btn.textContent = this._saveInProgress
+      ? '⏳ Guardando…'
+      : (isStandaloneApp() ? '💾 Guardar en el teléfono' : '💾 Guardar en dispositivo');
+    toolbar.classList.add('visible');
+  }
+
+  async saveToDevice() {
+    const hash = this.activeHash;
+    const status = this.activePlayback?.status ?? {};
+    if (!hash) return;
+
+    if (!this.isDownloadComplete(status)) {
+      const pct = Math.round((status.progress ?? 0) * 100);
+      this.log(`Descarga al ${pct}% — espera al 100% para guardar.`, true);
+      return;
+    }
+
+    if (this._saveInProgress) return;
+    this._saveInProgress = true;
+    this.updateSaveButton(status);
+
+    const fileName = status.fileName || 'pelicula.mp4';
+    let url = this.buildDownloadUrl(hash);
+    if (isNativeApp()) {
+      const base = getServerUrl();
+      if (base && !url.startsWith('http')) {
+        url = `${base}${url.startsWith('/') ? url : `/${url}`}`;
+      }
+    }
+
+    try {
+      this.log(`Guardando ${fileName}…`);
+
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      link.rel = 'noopener';
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      this.log(isStandaloneApp()
+        ? 'Descarga iniciada — revisa Descargas o Notificaciones.'
+        : 'Descarga iniciada — elige carpeta en tu navegador.');
+    } catch (err) {
+      this.log(`No se pudo guardar: ${err.message}`, true);
+    } finally {
+      this._saveInProgress = false;
+      this.updateSaveButton(status);
+    }
+  }
+
+  getVideoSeekableEnd(video) {
+    if (!video) return 0;
+    let end = 0;
+    try {
+      if (video.seekable?.length) {
+        end = video.seekable.end(video.seekable.length - 1);
+      }
+      if (video.buffered?.length) {
+        end = Math.max(end, video.buffered.end(video.buffered.length - 1));
+      }
+    } catch {
+      // ignore
+    }
+    return end;
+  }
+
+  formatClock(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  async prioritizeTorrentSeek(hash, time, duration) {
+    try {
+      await this.apiFetch(`/api/torrent/${hash}/seek`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ time, duration })
+      });
+    } catch {
+      // ignore
+    }
   }
 
   async startAacPlayback(video, hash, status, audioTrack, { resumeAt = 0, btnsContainer = null } = {}) {
     this.destroyHls();
-    this.log(`Convirtiendo audio a AAC (pista ${audioTrack + 1})...`);
+    let track = this.normalizeAudioTrack(audioTrack);
+    this.log(`Convirtiendo audio a AAC (pista ${track + 1})...`);
     this.setPlayerOverlay('Convirtiendo audio a AAC...\nEspera 30-90 segundos', 'loading');
 
-    const params = new URLSearchParams({ audio: String(audioTrack) });
+    const params = new URLSearchParams({ audio: String(track) });
+    if (this.preferSpanish || this.playbackProfile?.preferSpanish) {
+      params.set('lang', 'es');
+    }
+
     let prepRes;
+    let payload = {};
     try {
       prepRes = await this.fetchWithTimeout(`/api/torrent/${hash}/play/prepare?${params}`, 120000);
+      payload = await prepRes.json().catch(() => ({}));
     } catch {
       throw new Error('Timeout convirtiendo audio. Espera más descarga e inténtalo de nuevo.');
     }
-    const payload = await prepRes.json().catch(() => ({}));
+
+    if (!prepRes.ok && track > 0) {
+      this.log('Pista de audio no disponible — probando pista 1...', true);
+      track = 0;
+      const retryParams = new URLSearchParams({ audio: '0' });
+      if (this.preferSpanish || this.playbackProfile?.preferSpanish) retryParams.set('lang', 'es');
+      prepRes = await this.fetchWithTimeout(`/api/torrent/${hash}/play/prepare?${retryParams}`, 120000);
+      payload = await prepRes.json().catch(() => ({}));
+    }
 
     if (!prepRes.ok) {
       throw new Error(payload.error || `No se pudo preparar audio (${prepRes.status})`);
     }
 
-    this._currentHlsTrack = audioTrack;
+    track = payload.audioTrack ?? track;
+    this.selectedAudioTrack = track;
+    if (this.playbackProfile) this.playbackProfile.audioTrack = track;
+
+    this._currentHlsTrack = track;
     btnsContainer?.querySelectorAll('.audio-track-btn').forEach((btn) => {
       btn.disabled = false;
     });
 
-    video.src = payload.playUrl || this.buildPlayUrl(hash, audioTrack);
+    video.src = payload.playUrl || this.buildPlayUrl(hash, track);
     video.load();
     if (resumeAt > 1) {
       video.addEventListener('loadedmetadata', () => {
@@ -1283,7 +1686,7 @@ class P2PStreamController {
     await video.play().catch(() => {});
 
     this.clearPlayerOverlay();
-    this.log(`Stream listo — pista ${(payload.audioTrack ?? audioTrack) + 1}. Pulsa "PULSA AQUÍ PARA ESCUCHAR".`);
+    this.log(`Stream listo — pista ${track + 1}. Pulsa "PULSA AQUÍ PARA ESCUCHAR".`);
   }
 
   removeAudioPicker() {
@@ -1336,6 +1739,7 @@ class P2PStreamController {
       }
 
       if (ticks >= 16 && !video.muted && decoded === 0 && mozHas !== true) {
+        if ((video.currentTime || 0) > 120) return;
         clearInterval(this._audioWatchInterval);
         this._noAudioInStream = true;
         this.syncAudioUi(video);
@@ -1378,9 +1782,16 @@ class P2PStreamController {
   }
 
   async loadAudioTracks(hash) {
+    const params = new URLSearchParams();
+    if (this.preferSpanish || this.playbackProfile?.preferSpanish) {
+      params.set('lang', 'es');
+    }
+    const qs = params.toString();
+    const path = `/api/torrent/${hash}/audio${qs ? `?${qs}` : ''}`;
+
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
-        const res = await this.fetchWithTimeout(`/api/torrent/${hash}/audio`, 35000);
+        const res = await this.fetchWithTimeout(path, 35000);
         if (res.ok) return res.json();
       } catch {
         // retry
@@ -1394,30 +1805,54 @@ class P2PStreamController {
     this.loadAudioTracks(hash).then((probe) => {
       if (!probe || this.activeHash !== hash) return;
       this.audioProbe = probe;
-      if (probe.recommended != null && !probe.fallback && this.preferSpanish) {
+      const wantsSpanish = this.preferSpanish || this.playbackProfile?.preferSpanish;
+      if (probe.recommended != null && !probe.fallback && wantsSpanish) {
         this.selectedAudioTrack = probe.recommended;
         if (this.playbackProfile) this.playbackProfile.audioTrack = probe.recommended;
       }
-      this.setupServerAudioControls(video, hash, status, probe);
+      this.setupAudioControls(video, hash, status, probe);
     }).catch(() => {});
   }
 
-  setupServerAudioControls(video, hash, status, probe = null) {
+  setupAudioControls(video, hash, status, probe = null) {
     const toolbar = this.ui.playerToolbar;
     if (!toolbar) return;
 
-    if (!this.needsServerAudioControls(status)) {
-      toolbar.querySelectorAll('.unmute-btn, .audio-picker:not(.subtitle-picker)').forEach((el) => el.remove());
-      if (!toolbar.querySelector('.subtitle-picker')) {
-        toolbar.classList.remove('visible');
+    toolbar.querySelectorAll('.unmute-btn, .audio-picker:not(.subtitle-picker)').forEach((el) => el.remove());
+    toolbar.classList.add('visible');
+    this.addUnmuteButton(toolbar, video);
+
+    const applyProbe = (p) => {
+      if (p?.tracks?.length > 1) {
+        this.bindProbeAudioTracks(video, hash, status, p, toolbar);
+      } else if (video.audioTracks?.length > 1) {
+        this.bindNativeAudioTracks(video, toolbar);
       }
+    };
+
+    if (probe) {
+      applyProbe(probe);
       return;
     }
 
-    toolbar.querySelectorAll('.unmute-btn, .audio-picker:not(.subtitle-picker)').forEach((el) => el.remove());
-    toolbar.classList.add('visible');
+    void this.loadAudioTracks(hash).then((p) => {
+      if (p && this.activeHash === hash) {
+        this.audioProbe = p;
+        applyProbe(p);
+      } else if (video.audioTracks?.length > 1) {
+        this.bindNativeAudioTracks(video, toolbar);
+      }
+    });
 
-    this.addUnmuteButton(toolbar, video);
+    video.addEventListener('loadedmetadata', () => {
+      if (!toolbar.querySelector('.audio-picker:not(.subtitle-picker)') && video.audioTracks?.length > 1) {
+        this.bindNativeAudioTracks(video, toolbar);
+      }
+    }, { once: true });
+  }
+
+  bindProbeAudioTracks(video, hash, status, probe, toolbar) {
+    toolbar.querySelectorAll('.audio-picker:not(.subtitle-picker)').forEach((el) => el.remove());
 
     const picker = document.createElement('div');
     picker.className = 'audio-picker';
@@ -1430,26 +1865,19 @@ class P2PStreamController {
     const btns = document.createElement('div');
     btns.className = 'audio-track-btns';
 
-    const current = this.playbackProfile?.audioTrack ?? this.selectedAudioTrack ?? probe?.recommended ?? 0;
-    const options = probe?.tracks?.length
-      ? probe.tracks.map((t) => ({ track: t.index, label: t.label }))
-      : [
-        { track: 0, label: 'Pista 1 · Principal' },
-        { track: 1, label: 'Pista 2 · Español / Latino' }
-      ];
-
-    for (const opt of options) {
+    const current = this.playbackProfile?.audioTrack ?? this.selectedAudioTrack ?? probe.recommended ?? 0;
+    for (const opt of probe.tracks) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'audio-track-btn';
       btn.textContent = opt.label;
-      btn.dataset.track = String(opt.track);
-      btn.classList.toggle('active', opt.track === current);
+      btn.dataset.track = String(opt.index);
+      btn.classList.toggle('active', opt.index === current);
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
         this._triedAudioTracks = new Set();
-        this.switchServerAudioTrack(video, hash, status, opt.track, btns);
+        void this.switchAudioTrack(video, hash, status, opt.index, btns);
       });
       btns.appendChild(btn);
     }
@@ -1457,31 +1885,17 @@ class P2PStreamController {
     picker.appendChild(btns);
     toolbar.appendChild(picker);
 
-    const active = options.find((o) => o.track === current);
+    const active = probe.tracks.find((o) => o.index === current);
     this.log(`Pista: ${active?.label ?? `pista ${current + 1}`}. Usa la barra de audio debajo del reproductor.`);
   }
 
-  tryNextAudioTrack(video, hash, status) {
-    if (!this.needsServerAudioControls(status)) return false;
-    const indices = this.audioProbe?.tracks?.map((t) => t.index) ?? [0, 1, 2];
-    if (!this._triedAudioTracks) this._triedAudioTracks = new Set();
-
-    const current = this.playbackProfile?.audioTrack ?? 0;
-    this._triedAudioTracks.add(current);
-
-    const next = indices.find((i) => !this._triedAudioTracks.has(i));
-    if (next === undefined) return false;
-
-    this._triedAudioTracks.add(next);
-    this.log(`Reintentando audio — pista ${next + 1} de ${indices.length}...`);
-    const btns = this.ui.playerToolbar?.querySelector('.audio-track-btns');
-    this.switchServerAudioTrack(video, hash, status, next, btns);
-    return true;
-  }
-
-  async switchServerAudioTrack(video, hash, status, track, btnsContainer) {
-    if (!this.needsServerAudioControls(status)) return;
-    if (this._currentHlsTrack === track) return;
+  async switchAudioTrack(video, hash, status, trackIndex, btnsContainer) {
+    const probe = this.audioProbe;
+    const track = this.normalizeAudioTrack(trackIndex);
+    const preferSpanish = this.preferSpanish || this.playbackProfile?.preferSpanish;
+    const trackInfo = probe?.tracks?.find((t) => t.index === track);
+    const needsAac = this.needsTranscodedContainer(status)
+      || (trackInfo && this.trackNeedsStreamAac(trackInfo));
 
     this.selectedAudioTrack = track;
     if (this.playbackProfile) this.playbackProfile.audioTrack = track;
@@ -1491,28 +1905,99 @@ class P2PStreamController {
       btn.disabled = true;
     });
 
-    const resumeAt = video.currentTime || 0;
-    const wasPlaying = !video.paused && !video.ended;
+    if (!needsAac && video.audioTracks?.length > 1) {
+      const nativeIdx = probe?.tracks?.length
+        ? probe.tracks.findIndex((t) => t.index === track)
+        : track;
+      if (nativeIdx >= 0 && nativeIdx < video.audioTracks.length) {
+        this.setAudioTrack(video, nativeIdx);
+        btnsContainer?.querySelectorAll('.audio-track-btn').forEach((btn) => {
+          btn.disabled = false;
+        });
+        this.syncAudioUi(video);
+        video.muted = false;
+        video.play().catch(() => {});
+        this.log(`Audio: ${trackInfo?.label ?? `pista ${track + 1}`}`);
+        return;
+      }
+    }
 
+    const resumeAt = video.currentTime || 0;
     video.pause();
     video.muted = true;
 
-    try {
-      await this.startAacPlayback(video, hash, status, track, { resumeAt, btnsContainer });
-      this.syncAudioUi(video);
-      this.watchAudioOutput(video, hash, status);
-    } catch (err) {
-      btnsContainer?.querySelectorAll('.audio-track-btn').forEach((btn) => {
-        btn.disabled = false;
-      });
-      this.log(err.message, true);
+    if (needsAac) {
+      this.log(`Preparando audio AAC (pista ${track + 1})...`);
+      this.setPlayerOverlay('Preparando audio AAC...\nEspera unos segundos', 'loading');
     }
+
+    video.src = this.buildStreamUrl(hash, { audioTrack: track, probe, preferSpanish, status });
+    video.load();
+
+    if (resumeAt > 1) {
+      video.addEventListener('loadedmetadata', () => {
+        try { video.currentTime = resumeAt; } catch { /* ignore */ }
+      }, { once: true });
+    }
+
+    try {
+      await video.play();
+      this.clearPlayerOverlay();
+    } catch {
+      // ignore
+    }
+
+    btnsContainer?.querySelectorAll('.audio-track-btn').forEach((btn) => {
+      btn.disabled = false;
+    });
+    this._triedAudioTracks = new Set([track]);
+    this.watchAudioOutput(video, hash, status);
+  }
+
+  tryNextAudioTrack(video, hash, status) {
+    const nativeTracks = video.audioTracks;
+    if (nativeTracks && nativeTracks.length > 1) {
+      if (!this._triedAudioTracks) this._triedAudioTracks = new Set();
+      let current = 0;
+      for (let i = 0; i < nativeTracks.length; i++) {
+        if (nativeTracks[i].enabled) current = i;
+      }
+      for (let i = 0; i < nativeTracks.length; i++) {
+        if (i !== current && !this._triedAudioTracks.has(i)) {
+          this._triedAudioTracks.add(i);
+          this.setAudioTrack(video, i);
+          this.syncAudioUi(video);
+          video.muted = false;
+          video.play().catch(() => {});
+          this.log(`Probando pista de audio ${i + 1} (${this.formatTrackLabel(nativeTracks[i], i)})...`);
+          return true;
+        }
+      }
+    }
+
+    const indices = this.availableAudioTrackIndices();
+    if (indices.length <= 1) return false;
+
+    if (!this._triedAudioTracks) this._triedAudioTracks = new Set();
+    const current = this.playbackProfile?.audioTrack ?? this.selectedAudioTrack ?? 0;
+    this._triedAudioTracks.add(current);
+
+    const next = indices.find((i) => !this._triedAudioTracks.has(i));
+    if (next === undefined) return false;
+
+    this._triedAudioTracks.add(next);
+    this.log(`Reintentando audio — pista ${next + 1} de ${indices.length}...`);
+    const btns = this.ui.playerToolbar?.querySelector('.audio-track-btns');
+    void this.switchAudioTrack(video, hash, status, next, btns);
+    return true;
   }
 
   bindNativeAudioTracks(video, toolbar) {
     const init = () => {
       const tracks = video.audioTracks;
       if (!tracks || tracks.length <= 1) return;
+
+      toolbar.querySelectorAll('.audio-picker:not(.subtitle-picker)').forEach((el) => el.remove());
 
       const picker = document.createElement('div');
       picker.className = 'audio-picker';
@@ -1523,8 +2008,9 @@ class P2PStreamController {
 
       const btns = document.createElement('div');
       btns.className = 'audio-track-btns';
-      const preferred = this.findPreferredTrackIndex(tracks);
+      const preferred = this.playbackProfile?.audioTrack ?? this.findPreferredTrackIndex(tracks);
       this.setAudioTrack(video, preferred);
+      if (this.playbackProfile) this.playbackProfile.audioTrack = preferred;
 
       for (let i = 0; i < tracks.length; i++) {
         const btn = document.createElement('button');
@@ -1536,17 +2022,25 @@ class P2PStreamController {
           e.preventDefault();
           e.stopPropagation();
           this.setAudioTrack(video, i);
+          if (this.playbackProfile) this.playbackProfile.audioTrack = i;
           btns.querySelectorAll('.audio-track-btn').forEach((b, j) => b.classList.toggle('active', j === i));
           this.syncAudioUi(video);
+          video.muted = false;
+          video.play().catch(() => {});
           this.log(`Audio: ${btn.textContent}`);
         });
         btns.appendChild(btn);
       }
       picker.appendChild(btns);
       toolbar.appendChild(picker);
+      this.log(`Pista: ${this.formatTrackLabel(tracks[preferred], preferred)}. Cambia el audio en la barra inferior.`);
     };
 
-    video.addEventListener('loadedmetadata', init, { once: true });
+    if (video.audioTracks?.length > 1) {
+      init();
+    } else {
+      video.addEventListener('loadedmetadata', init, { once: true });
+    }
   }
 
   minStreamBytes() {
@@ -1560,10 +2054,11 @@ class P2PStreamController {
   }
 
   async tryDirectStreamFallback(video, hash) {
-    this.log('Conversión AAC falló — probando stream directo...', true);
-    video.src = this.buildStreamUrl(hash);
+    this.log('Stream con AAC falló — probando archivo directo...', true);
+    video.src = apiUrl(`/api/torrent/${hash}/stream?t=${Date.now()}`);
     video.load();
     await video.play().catch(() => {});
+    this.setupAudioControls(video, hash, this.activePlayback?.status ?? {}, this.audioProbe);
   }
 
   async startPlayback(hash, titleDisplay, status = {}) {
@@ -1575,43 +2070,66 @@ class P2PStreamController {
 
     const mountPoint = this.ui.mountPoint;
     mountPoint.innerHTML = '';
+    this.activePlayback?.player?.destroy();
     this.removeAudioPicker();
     this._triedAudioTracks = new Set();
     this._subtitlesLoaded = false;
     this.subtitleTracks = null;
+    this._handledDownloadComplete = false;
     this.subtitleOffset = this.loadSubtitleOffset(hash);
     this.activeTorrentName = status.name || null;
 
     this.clearPlayerOverlay();
 
-    const wrap = document.createElement('div');
-    wrap.className = 'player-wrap';
-
-    const video = document.createElement('video');
-    video.muted = true;
-    video.volume = 1;
-    video.preload = 'auto';
+    let player = null;
+    let video;
+    let wrap;
 
     let initialTrack = this.playbackProfile?.audioTrack ?? this.selectedAudioTrack ?? 0;
-    const needsAac = this.needsServerAudioControls(status);
+    const preferSpanish = this.preferSpanish || this.playbackProfile?.preferSpanish;
 
-    video.controls = true;
-    video.autoplay = true;
-    video.playsInline = true;
-    video.style.maxWidth = '100%';
-    video.style.maxHeight = '100%';
-    video.setAttribute('controlsList', 'nodownload');
+    if (USE_LEGACY_PLAYER) {
+      wrap = document.createElement('div');
+      wrap.className = 'player-wrap';
+      video = document.createElement('video');
+      video.muted = true;
+      video.volume = 1;
+      video.preload = 'auto';
+      video.autoplay = true;
+      video.controls = true;
+      video.playsInline = true;
+      video.style.maxWidth = '100%';
+      video.style.maxHeight = '100%';
+      video.setAttribute('controlsList', 'nodownload');
+      wrap.appendChild(video);
+      mountPoint.appendChild(wrap);
+      this.activePlayback = { player: null, hash, status, titleDisplay, wrap, video };
+    } else {
+      player = new CustomVideoPlayer();
+      video = player.video;
+      video.muted = true;
+      video.volume = 1;
+      video.preload = 'auto';
+      video.autoplay = true;
+      this.activePlayback = { player, hash, status, titleDisplay, wrap: player.root, video };
+      player.mount(mountPoint);
+      this.applyKnownDuration(player, status);
+      player.setSeekHandler((time, duration) => this.handlePlayerSeek(time, duration));
+      player.setSubtitleMenu({
+        tracks: [],
+        activeId: null,
+        offset: this.subtitleOffset,
+        onSelect: () => {},
+        onOffsetChange: () => {}
+      });
+    }
 
-    this.activePlayback = { hash, status, titleDisplay, wrap, video };
-
-    wrap.appendChild(video);
-    mountPoint.appendChild(wrap);
-
-    this.setupServerAudioControls(video, hash, status, null);
     this.loadSubtitles(video, hash).catch(() => {});
 
     const markPlaybackReady = () => {
       if (video.readyState < 2) return;
+      player?.setBooting?.(false);
+      player?.setWaiting?.(false);
       this.clearPlayerOverlay();
       this.clearPeerWait();
       this.playbackBooting = false;
@@ -1619,56 +2137,22 @@ class P2PStreamController {
         this.playbackStarted = true;
         this.syncAudioUi(video);
         this.watchAudioOutput(video, hash, status);
-        this._triedAudioTracks = new Set([this.playbackProfile?.audioTrack ?? 0]);
-        const aacNote = needsAac ? ' · AAC' : '';
-        this.log(`Reproduciendo: ${titleDisplay}${aacNote} — pulsa "PULSA AQUÍ PARA ESCUCHAR"`);
+        this._triedAudioTracks = new Set([this.playbackProfile?.audioTrack ?? initialTrack]);
+        this.log(`Reproduciendo: ${titleDisplay} — pulsa "PULSA AQUÍ PARA ESCUCHAR"`);
         this.setUIState(false);
+        if (player) this.applyKnownDuration(player, status);
         if (!this._subtitlesLoaded) {
           this.loadSubtitles(video, hash).catch(() => {});
         }
       }
     };
 
-    if (needsAac) {
-      this.refreshAudioProbeInBackground(hash, video, status);
-      try {
-        await this.startAacPlayback(video, hash, status, initialTrack);
-      } catch (err) {
-        this.playbackBooting = false;
-        this.log(err.message, true);
-        try {
-          await this.tryDirectStreamFallback(video, hash);
-        } catch {
-          this.setPlayerOverlay(`Error: ${err.message}`, 'error');
-          this.setUIState(false);
-          return false;
-        }
-      }
-    } else {
-      const fileName = (status.fileName || '').toLowerCase();
-      if (fileName.endsWith('.mkv') || fileName.endsWith('.avi') || fileName.endsWith('.wmv')) {
-        this.log('Formato no nativo — prueba una calidad MP4 (YTS/latino 720p).', true);
-      } else if (isStandaloneApp()) {
-        this.log('Descargando inicio del video en el dispositivo...');
-      } else {
-        this.log('Reproduciendo stream directo del archivo.');
-      }
-
-      const streamUrl = this.buildStreamUrl(hash);
-      if (!streamUrl) {
-        this.playbackBooting = false;
-        this.setPlayerOverlay('No se pudo iniciar el stream — espera más peers o prueba otra calidad.', 'error');
-        return false;
-      }
-      video.src = streamUrl;
-      video.load();
-      video.play().catch(() => {});
-    }
-
     const bootTimeout = setTimeout(() => {
       if (!this.playbackStarted) {
+        player?.setBooting?.(false);
         this.playbackBooting = false;
         this.log('El video tarda en arrancar — sigue descargando, no recargues la pagina.', true);
+        this.setPlayerOverlay('Esperando datos del torrent…\nSigue conectando peers', 'loading');
       }
     }, 45000);
 
@@ -1677,10 +2161,19 @@ class P2PStreamController {
       markPlaybackReady();
     }, { once: true });
 
+    video.addEventListener('loadeddata', markPlaybackReady);
+
     video.addEventListener('volumechange', () => this.syncAudioUi(video));
 
     video.addEventListener('error', () => {
       clearTimeout(bootTimeout);
+      const resumeAt = video.currentTime || 0;
+
+      if (this.playbackStarted && resumeAt > 30) {
+        void this.handleMidPlaybackError(video, hash, status);
+        return;
+      }
+
       this.playbackBooting = false;
       this.playbackStarted = false;
       if (this.tryNextAudioTrack(video, hash, status)) return;
@@ -1688,6 +2181,51 @@ class P2PStreamController {
       this.log(`Error de reproducción (${code ?? '?'}). Prueba otra calidad MP4 H264/AAC.`, true);
       this.setUIState(false);
     });
+
+    if (this.needsTranscodedContainer(status)) {
+      this.log('Convirtiendo MKV/AVI a MP4/AAC en el stream...');
+    } else if (isStandaloneApp()) {
+      this.log('Descargando inicio del video en el dispositivo...');
+    } else {
+      this.log('Reproduciendo stream del archivo.');
+    }
+
+    const probe = await this.loadAudioTracks(hash);
+    if (probe) {
+      this.audioProbe = probe;
+      if (probe.recommended != null && !probe.fallback) {
+        initialTrack = this.normalizeAudioTrack(probe.recommended);
+        this.selectedAudioTrack = initialTrack;
+        if (this.playbackProfile) this.playbackProfile.audioTrack = initialTrack;
+      }
+    }
+
+    const trackInfo = probe?.tracks?.find((t) => t.index === initialTrack);
+    if (this.needsTranscodedContainer(status)) {
+      this.setPlayerOverlay('Preparando stream compatible...\nEspera unos segundos', 'loading');
+    } else if (trackInfo && this.trackNeedsStreamAac(trackInfo)) {
+      this.log(`Audio ${trackInfo.codec} — preparando stream AAC compatible.`);
+    }
+
+    const streamUrl = this.buildStreamUrl(hash, { audioTrack: initialTrack, probe, preferSpanish, status });
+    if (!streamUrl) {
+      this.playbackBooting = false;
+      this.setPlayerOverlay('No se pudo iniciar el stream — espera más peers o prueba otra calidad.', 'error');
+      return false;
+    }
+    video.src = streamUrl;
+    video.load();
+    video.play().catch(() => {});
+    this.setupAudioControls(video, hash, status, probe);
+    if (this.isDownloadComplete(status)) {
+      player?.setDownloadComplete?.(true);
+    }
+    this.refreshAudioProbeInBackground(hash, video, status);
+
+    if (video.readyState >= 2) {
+      clearTimeout(bootTimeout);
+      markPlaybackReady();
+    }
 
     return true;
   }
@@ -1700,13 +2238,31 @@ class P2PStreamController {
 
     const resumeAt = video.currentTime || 0;
     const wasPaused = video.paused;
-    const streamUrl = `${this.buildStreamUrl(this.activeHash)}?t=${Date.now()}`;
+    const muted = video.muted;
+    const volume = video.volume;
+
+    let streamUrl;
+    const track = this.playbackProfile?.audioTrack ?? this.selectedAudioTrack ?? 0;
+    const preferSpanish = this.preferSpanish || this.playbackProfile?.preferSpanish;
+    if (video.src.includes('/play')) {
+      streamUrl = this.buildPlayUrl(this.activeHash, track);
+    } else {
+      streamUrl = this.buildStreamUrl(this.activeHash, {
+        audioTrack: track,
+        probe: this.audioProbe,
+        preferSpanish,
+        status: playback.status
+      });
+    }
+
     video.src = streamUrl;
     video.load();
     video.addEventListener('loadedmetadata', () => {
       if (resumeAt > 1) {
         try { video.currentTime = resumeAt; } catch { /* ignore */ }
       }
+      video.muted = muted;
+      video.volume = volume;
     }, { once: true });
     if (!wasPaused) video.play().catch(() => {});
     this.loadSubtitles(video, this.activeHash).catch(() => {});
@@ -1771,6 +2327,12 @@ class P2PStreamController {
 
         const status = await res.json();
         this.updateMetrics(status);
+        if (this.activePlayback?.status) {
+          this.activePlayback.status = { ...this.activePlayback.status, ...status };
+        }
+        if (this.getActivePlayer()) {
+          this.applyKnownDuration(this.getActivePlayer(), status);
+        }
 
         if (wasRecovering) {
           const v = this.activePlayback?.video;
@@ -1794,7 +2356,9 @@ class P2PStreamController {
         const video = this.activePlayback?.video;
         const hasFrames = video && video.readyState >= 2;
 
-        if (video && (this.playbackBooting || this.playbackStarted)) {
+        if (video && this.playbackStarted && hasFrames) {
+          this.clearPlayerOverlay();
+        } else if (video && this.playbackBooting && hasFrames) {
           this.clearPlayerOverlay();
         } else if (!this.playbackStarted && !this.playbackBooting) {
           const minBytes = this.minStreamBytes();
@@ -1858,9 +2422,25 @@ class P2PStreamController {
           }
         }
 
-        if (status.progress >= 1) {
-          this.log('Descarga completada. Modo seeding activo.');
+        if (this.getActivePlayer()) {
+          this.applyKnownDuration(this.getActivePlayer(), status);
         }
+
+        if (this.isDownloadComplete(status) && !this._handledDownloadComplete) {
+          this._handledDownloadComplete = true;
+          if (this.activePlayback) {
+            this.activePlayback.status = { ...this.activePlayback.status, ...status };
+          }
+          if (this.playbackStarted && !this.playbackBooting) {
+            const video = this.activePlayback?.video;
+            if (video) void this.onDownloadComplete(video, status);
+          }
+        } else if (status.progress >= 1 && !this._handledDownloadComplete) {
+          this._handledDownloadComplete = true;
+          this.log('Descarga completa — ya puedes guardar la película en tu dispositivo.');
+        }
+
+        this.updateSaveButton(status);
       } catch {
         // ignore transient poll errors
       }
@@ -1888,6 +2468,8 @@ class P2PStreamController {
     this.activeMagnet = magnetURI;
     this._torrent404Count = 0;
     this._streamReloadAtBytes = 0;
+    this._handledDownloadComplete = false;
+    this._saveInProgress = false;
     this._startupWaitSince = Date.now();
     this.playbackStarted = false;
     this.playbackBooting = false;
@@ -1903,7 +2485,7 @@ class P2PStreamController {
       this.log(isStandaloneApp() ? `Torrent añadido: ${titleDisplay}` : `Swarm conectado (TCP/UDP). ${titleDisplay}`);
       this.pollStatus(titleDisplay);
 
-      if (status.ready && status.fileName && (status.canStream || !isStandaloneApp())) {
+      if (status.ready && status.fileName && (status.canStream || this.canStartStream(status))) {
         await this.startPlayback(this.activeHash, titleDisplay, status);
       }
 
@@ -1931,6 +2513,10 @@ class P2PStreamController {
     this.ui.peers.textContent = status.peers ?? 0;
     this.ui.dl.textContent = this.formatBytes(status.downloadSpeed ?? 0) + '/s';
     this.ui.ul.textContent = this.formatBytes(status.uploadSpeed ?? 0) + '/s';
+    if (this.ui.dlProgress) {
+      const pct = Math.round((status.progress ?? 0) * 100);
+      this.ui.dlProgress.textContent = `${pct}%`;
+    }
   }
 
   formatBytes(bytes) {

@@ -17,6 +17,7 @@ import {
   summarizeSubtitleFiles
 } from './subtitles.js';
 import { isOpenSubtitlesConfigured } from './sources/opensubtitles.js';
+import { clearDurationCache, getCachedDuration, scheduleDurationProbe } from './probe-duration.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3001;
@@ -101,6 +102,18 @@ function getMimeType(name) {
   return types[ext] || 'application/octet-stream';
 }
 
+function sanitizeDownloadName(name) {
+  const base = path.basename(name || 'video.mp4');
+  return base.replace(/[^\w.\-() \[\]]+/g, '_').slice(0, 180) || 'video.mp4';
+}
+
+function isFileDownloadReady(file, torrent) {
+  if (!file?.length) return false;
+  if (file.done) return true;
+  const downloaded = file.downloaded ?? torrent?.downloaded ?? 0;
+  return downloaded >= file.length * 0.999 || (torrent?.progress ?? 0) >= 0.999;
+}
+
 function getFilePieceRange(torrent, file, start = 0, end = Math.min(file.length - 1, 2 * 1024 * 1024)) {
   if (!torrent.pieceLength || !file) return null;
   const fileOffset = file.offset || 0;
@@ -161,7 +174,10 @@ function torrentStatus(torrent) {
     downloadedHeadBytes: startupBytes,
     startupBytes,
     canStream: startupBytes >= 256 * 1024 || downloadedBytes >= 256 * 1024,
-    paused: Boolean(torrent.paused)
+    paused: Boolean(torrent.paused),
+    durationSeconds: getCachedDuration(torrent.infoHash),
+    downloadComplete: isFileDownloadReady(file, torrent),
+    downloadReady: isFileDownloadReady(file, torrent)
   };
 }
 
@@ -425,6 +441,7 @@ app.post('/api/torrent', async (req, res) => {
       cleanupHls(torrent.infoHash);
       cleanupPlayMp4(torrent.infoHash);
       cleanupSubtitleCache(torrent.infoHash);
+      clearDurationCache(torrent.infoHash);
       torrents.delete(torrent.infoHash.toLowerCase());
     });
 
@@ -451,6 +468,7 @@ app.get('/api/torrent/:hash', (req, res) => {
       return;
     }
 
+    scheduleDurationProbe(torrent, { prioritizeRange, pickVideoFile });
     res.json(torrentStatus(torrent));
   } catch (err) {
     console.error('[torrent:status]', err.message);
@@ -483,6 +501,7 @@ app.delete('/api/torrent/:hash', (req, res) => {
   cleanupHls(torrent.infoHash);
   cleanupPlayMp4(torrent.infoHash);
   cleanupSubtitleCache(torrent.infoHash);
+  clearDurationCache(torrent.infoHash);
   torrents.delete(torrent.infoHash.toLowerCase());
   res.json({ ok: true });
 });
@@ -506,12 +525,36 @@ function prepareVideoForStreaming(torrent, targetFile) {
   if (!targetFile) return;
   for (const file of torrent.files ?? []) {
     if (file === targetFile) {
-      file.select?.(10);
+      file.select?.(100);
     } else {
       file.deselect?.();
     }
   }
   torrent.resume?.();
+}
+
+function prioritizeMoovTail(torrent, file) {
+  if (!file?.length) return;
+  const ext = path.extname(file.name || '').toLowerCase();
+  if (ext !== '.mp4' && ext !== '.m4v' && ext !== '.mov') return;
+  const tailStart = Math.max(0, file.length - 16 * 1024 * 1024);
+  prioritizeRange(torrent, file, tailStart, file.length - 1);
+}
+
+function seekByteRange(file, time, duration) {
+  const total = Number(duration) || 0;
+  if (total <= 0 || !file?.length) {
+    return { byteOffset: 0, start: 0, end: Math.min((file?.length ?? 1) - 1, 8 * 1024 * 1024) };
+  }
+  const ratio = Math.max(0, Math.min(1, time / total));
+  const byteOffset = Math.floor(ratio * file.length);
+  const before = 4 * 1024 * 1024;
+  const after = 32 * 1024 * 1024;
+  return {
+    byteOffset,
+    start: Math.max(0, byteOffset - before),
+    end: Math.min(file.length - 1, byteOffset + after)
+  };
 }
 
 function bindVideoStreaming(torrent) {
@@ -520,7 +563,9 @@ function bindVideoStreaming(torrent) {
   if (videoFile?.length) {
     const headLen = Math.min(videoFile.length - 1, 8 * 1024 * 1024);
     prioritizeRange(torrent, videoFile, 0, headLen);
+    prioritizeMoovTail(torrent, videoFile);
   }
+  scheduleDurationProbe(torrent, { prioritizeRange, pickVideoFile });
   torrent.resume?.();
   torrent.reannounce?.();
   setTimeout(() => torrent.reannounce?.(), 3000);
@@ -531,7 +576,7 @@ function prioritizeRange(torrent, file, start, end) {
   if (!range) return;
 
   const pieceStart = range.start;
-  const pieceEnd = Math.min(torrent.pieces.length - 1, range.end + 8);
+  const pieceEnd = Math.min(torrent.pieces.length - 1, range.end + 16);
   torrent.select?.(pieceStart, pieceEnd, 100);
   torrent.critical?.(pieceStart, pieceEnd);
 }
@@ -621,12 +666,14 @@ app.get('/api/torrent/:hash/audio', async (req, res) => {
     console.warn('[audio:probe]', err.message);
     const preferSpanish = req.query.lang === 'es' || req.query.es === '1';
     res.json({
-      tracks: [
-        { index: 0, language: 'eng', codec: 'unknown', label: 'Pista 1 · Inglés' },
-        { index: 1, language: 'spa', codec: 'unknown', label: 'Pista 2 · Español / Latino' }
-      ],
-      recommended: preferSpanish ? 1 : 0,
-      count: 2,
+      tracks: [{
+        index: 0,
+        language: preferSpanish ? 'spa' : 'eng',
+        codec: 'unknown',
+        label: preferSpanish ? 'Pista 1 · Español' : 'Pista 1 · Inglés'
+      }],
+      recommended: 0,
+      count: 1,
       fallback: true
     });
   }
@@ -651,12 +698,17 @@ app.get('/api/torrent/:hash/play/prepare', async (req, res) => {
       return;
     }
 
-    const audioTrack = Math.max(0, Number.parseInt(req.query.audio ?? '0', 10) || 0);
-    const result = await ensurePlayMp4(file, torrent.infoHash, { audioTrack });
+    const requestedTrack = Math.max(0, Number.parseInt(req.query.audio ?? '0', 10) || 0);
+    const preferSpanish = req.query.lang === 'es' || req.query.es === '1';
+    const result = await ensurePlayMp4(file, torrent.infoHash, {
+      audioTrack: requestedTrack,
+      preferSpanish
+    });
+    const resolvedTrack = result.audioTrack ?? requestedTrack;
     res.json({
       ok: true,
-      audioTrack: result.audioTrack ?? audioTrack,
-      playUrl: `/api/torrent/${torrent.infoHash}/play?audio=${audioTrack}`
+      audioTrack: resolvedTrack,
+      playUrl: `/api/torrent/${torrent.infoHash}/play?audio=${resolvedTrack}`
     });
   } catch (err) {
     console.warn('[play:prepare]', err.message);
@@ -678,15 +730,19 @@ app.get('/api/torrent/:hash/play', async (req, res) => {
       return;
     }
 
-    const audioTrack = Math.max(0, Number.parseInt(req.query.audio ?? '0', 10) || 0);
-    let fp = getPlayFilePath(torrent.infoHash, audioTrack);
+    const requestedTrack = Math.max(0, Number.parseInt(req.query.audio ?? '0', 10) || 0);
+    const preferSpanish = req.query.lang === 'es' || req.query.es === '1';
+    let fp = getPlayFilePath(torrent.infoHash, requestedTrack);
 
     if (!fp) {
       if (!isFfmpegAvailable()) {
         res.status(503).json({ error: 'FFmpeg no disponible.' });
         return;
       }
-      const result = await ensurePlayMp4(file, torrent.infoHash, { audioTrack });
+      const result = await ensurePlayMp4(file, torrent.infoHash, {
+        audioTrack: requestedTrack,
+        preferSpanish
+      });
       fp = result.path;
     }
 
@@ -812,6 +868,10 @@ app.get('/api/torrent/:hash/stream', async (req, res) => {
       'Content-Type': mime
     });
     prioritizeRange(torrent, file, start, end);
+    // Precargar más allá del rango pedido por el navegador durante reproducción
+    const ahead = Math.min(file.length - 1, end + 24 * 1024 * 1024);
+    if (ahead > end) prioritizeRange(torrent, file, end, ahead);
+    prioritizeMoovTail(torrent, file);
     pipeStream(file.createReadStream({ start, end }), res);
     return;
   }
@@ -824,6 +884,82 @@ app.get('/api/torrent/:hash/stream', async (req, res) => {
     'Cache-Control': 'no-store'
   });
   pipeStream(file.createReadStream(), res);
+});
+
+app.get('/api/torrent/:hash/download', (req, res) => {
+  const torrent = getTorrent(req.params.hash);
+  if (!torrent || torrent.destroyed) {
+    res.status(404).json({ error: 'Torrent not found' });
+    return;
+  }
+
+  const file = pickVideoFile(torrent.files);
+  if (!file) {
+    res.status(425).json({ error: 'Metadata not ready' });
+    return;
+  }
+
+  if (!isFileDownloadReady(file, torrent)) {
+    const pct = Math.round((torrent.progress ?? 0) * 100);
+    res.status(425).json({
+      error: 'Descarga incompleta',
+      progress: torrent.progress ?? 0,
+      message: `Espera al 100% (ahora ~${pct}%)`
+    });
+    return;
+  }
+
+  const safeName = sanitizeDownloadName(file.name);
+  const mime = getMimeType(file.name);
+
+  if (req.method === 'HEAD') {
+    res.writeHead(200, {
+      'Content-Length': file.length,
+      'Content-Type': mime,
+      'Content-Disposition': `attachment; filename="${safeName}"`
+    });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Length': file.length,
+    'Content-Type': mime,
+    'Content-Disposition': `attachment; filename="${safeName}"`,
+    'Cache-Control': 'no-store'
+  });
+  pipeStream(file.createReadStream(), res);
+});
+
+app.post('/api/torrent/:hash/seek', (req, res) => {
+  try {
+    const torrent = getTorrent(req.params.hash);
+    if (!torrent || torrent.destroyed) {
+      res.status(404).json({ error: 'Torrent not found' });
+      return;
+    }
+
+    const file = pickVideoFile(torrent.files);
+    if (!file) {
+      res.status(425).json({ error: 'Metadata not ready' });
+      return;
+    }
+
+    const time = Math.max(0, Number(req.body?.time) || 0);
+    const duration = Math.max(0, Number(req.body?.duration) || 0);
+    prepareVideoForStreaming(torrent, file);
+
+    const { byteOffset, start, end } = seekByteRange(file, time, duration);
+    prioritizeRange(torrent, file, start, end);
+    prioritizeMoovTail(torrent, file);
+    torrent.resume?.();
+    torrent.reannounce?.();
+
+    res.json({ ok: true, byteOffset, start, end, fileLength: file.length });
+  } catch (err) {
+    console.warn('[torrent:seek]', err.message);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 const distPath = path.join(__dirname, '..', 'dist');
@@ -893,13 +1029,27 @@ const server = app.listen(listenPort, listenHost, () => {
 server.on('error', (err) => {
   console.error('[server] listen failed:', err.message);
   mobileLog(`HTTP error: ${err?.code || 'ERR'} ${err.message}`);
+  if (err.code === 'EADDRINUSE' && !isMobileRuntime) {
+    console.error('[server] Puerto 3001 ocupado. Cierra otras instancias de npm run dev e inténtalo de nuevo.');
+    process.exit(1);
+  }
 });
 
 if (!isMobileRuntime) {
   getClient();
 }
 
-process.on('SIGINT', () => {
-  if (client) client.destroy(() => process.exit(0));
-  else process.exit(0);
-});
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+function shutdown() {
+  const finish = () => process.exit(0);
+  if (client) {
+    client.destroy(() => {
+      server.close(finish);
+    });
+  } else {
+    server.close(finish);
+  }
+  setTimeout(finish, 2000).unref();
+}

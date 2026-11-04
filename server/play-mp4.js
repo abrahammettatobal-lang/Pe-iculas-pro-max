@@ -4,7 +4,7 @@ import { unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveFfmpegPath } from './ffmpeg-path.js';
-import { waitForDownload } from './transcode.js';
+import { resolveAudioTrack, waitForDownload } from './transcode.js';
 
 const jobs = new Map();
 
@@ -40,7 +40,7 @@ function buildArgs(audioTrack, outFile, reencodeVideo) {
     '-map',
     '0:v:0',
     '-map',
-    `0:a:${audioTrack}`,
+    `0:a:${audioTrack}?`,
     ...videoArgs,
     '-c:a',
     'aac',
@@ -114,8 +114,12 @@ async function waitForPlayFile(outFile, timeoutMs, job) {
   throw new Error('Timeout generando stream con audio AAC');
 }
 
-export async function ensurePlayMp4(file, hash, { audioTrack = 0 } = {}) {
-  const track = Math.max(0, audioTrack);
+export async function ensurePlayMp4(file, hash, { audioTrack = 0, preferSpanish = false } = {}) {
+  file.select?.();
+  await waitForDownload(file, 512 * 1024, 90000);
+
+  const { track: resolvedTrack } = await resolveAudioTrack(file, hash, { audioTrack, preferSpanish });
+  const track = Math.max(0, resolvedTrack);
   const jobKey = `${hash.toLowerCase()}:${track}`;
   const outFile = playPath(hash, track);
   const ffPath = resolveFfmpegPath();
@@ -129,6 +133,9 @@ export async function ensurePlayMp4(file, hash, { audioTrack = 0 } = {}) {
   }
 
   const existing = jobs.get(jobKey);
+  if (existing?.failed) {
+    throw new Error('No se pudo convertir el audio a AAC');
+  }
   if (existing && !existing.failed) {
     return waitForPlayFile(outFile, 90000, existing);
   }
@@ -138,15 +145,12 @@ export async function ensurePlayMp4(file, hash, { audioTrack = 0 } = {}) {
     await unlink(outFile).catch(() => {});
   }
 
-  file.select?.();
-  await waitForDownload(file, 512 * 1024, 90000);
-
-  const job = { stopped: false, failed: false, process: null, retried: false };
+  const job = { stopped: false, failed: false, process: null, retried: false, track };
   jobs.set(jobKey, job);
 
   const startEncode = (reencodeVideo) => {
     const readStream = file.createReadStream();
-    const proc = spawn(ffPath, buildArgs(track, outFile, reencodeVideo), { windowsHide: true });
+    const proc = spawn(ffPath, buildArgs(job.track, outFile, reencodeVideo), { windowsHide: true });
     job.process = proc;
     let stderr = '';
 

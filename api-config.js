@@ -28,7 +28,7 @@ export function isWebBrowser() {
   if (protocol === 'file:') return true;
   if (hostname === 'localhost' || hostname === '127.0.0.1') {
     // Vite, preview o express en PC — no es WebView de Android
-    return port === '5173' || port === '4173' || port === '3001' || port === '';
+    return port === '5173' || port === '5174' || port === '5175' || port === '4173' || port === '3001' || port === '';
   }
   return false;
 }

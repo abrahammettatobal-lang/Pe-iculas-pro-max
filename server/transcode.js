@@ -13,15 +13,19 @@ export function needsTranscode(fileName) {
 
 export function waitForDownload(file, minBytes = 8 * 1024 * 1024, timeoutMs = 180000) {
   return new Promise((resolve, reject) => {
-    const target = Math.min(
-      minBytes,
-      Math.max(2 * 1024 * 1024, Math.floor(file.length * 0.08))
-    );
+    const fileLen = file?.length ?? 0;
+    const wantFull = fileLen > 0 && minBytes >= fileLen * 0.95;
+    const target = wantFull
+      ? fileLen
+      : Math.min(
+          minBytes,
+          Math.max(2 * 1024 * 1024, Math.floor(fileLen * 0.08))
+        );
     const deadline = Date.now() + timeoutMs;
 
     const tick = () => {
       const got = file.downloaded ?? 0;
-      if (got >= target || file.progress >= 0.08) {
+      if (got >= target || (file.progress ?? 0) >= 0.999) {
         resolve();
         return;
       }
@@ -57,7 +61,7 @@ function buildFfmpegArgs(audioTrack) {
     '-map',
     '0:v:0',
     '-map',
-    `0:a:${audioTrack}`,
+    `0:a:${audioTrack}?`,
     '-c:v',
     'libx264',
     '-preset',

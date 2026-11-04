@@ -39,7 +39,7 @@ OPENSUBTITLES_API_KEY=tu_clave
 
 Clave gratuita: [https://www.opensubtitles.com/en/consumers](https://www.opensubtitles.com/en/consumers)
 
-En PowerShell, también puedes exportar la variable antes de arrancar:
+En PowerShell o bash, también puedes exportar la variable antes de arrancar:
 
 ```powershell
 $env:OPENSUBTITLES_API_KEY="tu_clave_aqui"
