@@ -1,4 +1,32 @@
+import '@fontsource-variable/archivo/wdth.css';
+import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
+import './styles/history.css';
+import './styles/downloads.css';
+import './styles/recommend.css';
 import { makeMagnet } from './trackers.js';
+import { addSearch, attachSearchHistory, clearSearches, clearWatchHistory, getWatchHistory } from './features/history.js';
+import {
+  clearFavorites,
+  getFavorites,
+  getSettings,
+  isFavorite,
+  setSettings,
+  toggleFavorite
+} from './features/library.js';
+import { renderDetails, shareMovie } from './features/details.js';
+import { attachResume, renderContinueWatching } from './features/resume.js';
+import { initSessionExtras, trackVideoSession, untrackVideoSession } from './features/session-extras.js';
+import { initBackup } from './features/backup.js';
+import { attachPlayerExtras, detachPlayerExtras } from './features/player-extras.js';
+import { renderWatchHistory, watchHistoryStats } from './features/watch-history-view.js';
+import * as rec from './features/recommend.js';
+import {
+  createDownloadsClient,
+  renderDownloadButton,
+  renderDownloadsView,
+  playDownload
+} from './features/downloads.js';
 import { parseRoute, routePath } from './router.js';
 import { CustomVideoPlayer } from './player.js';
 import {
@@ -12,6 +40,7 @@ import {
   isWebBrowser,
   needsServerSetup,
   normalizeServerInput,
+  markBackendUnhealthy,
   setServerUrl,
   waitForDevBackend
 } from './api-config.js';
@@ -59,8 +88,17 @@ class P2PStreamController {
     this.subtitleOffset = 0;
     this.activeTorrentName = null;
     this._handlingRoute = false;
+    this._routeSeq = 0;
     this._genreButtons = new Map();
     this.activeMovie = null;
+    /** Se incrementa en cada inicio/parada: las tareas async antiguas comparan y abortan */
+    this._playbackSession = 0;
+    /** Hash que se está preparando (antes de que activeHash esté listo) */
+    this._pendingHash = null;
+    this._bootTimeout = null;
+    this._pollInFlight = false;
+    this._releasePromise = null;
+    this._backButtonHandle = null;
 
     this.ui = {
       searchInput: document.getElementById('search-input'),
@@ -105,6 +143,10 @@ class P2PStreamController {
     this._booted = false;
 
     this.bindEvents();
+    this.initFeatures();
+    this.initExtras();
+    this.initInfiniteScroll();
+    void this.initNativeBackButton();
     this.ui.serverSetup?.classList.add('hidden');
 
     if (needsServerSetup()) {
@@ -170,7 +212,9 @@ class P2PStreamController {
       this.log('Servidor conectado.');
     } catch {
       setServerUrl('');
-      this.log('No se pudo conectar. ¿npm start activo y URL correcta?', true);
+      this.log(isStandaloneApp()
+        ? 'No se pudo conectar. Revisa la URL del servidor.'
+        : 'No se pudo conectar. ¿npm start activo y URL correcta?', true);
     } finally {
       this.ui.serverSaveBtn.disabled = false;
     }
@@ -188,18 +232,273 @@ class P2PStreamController {
   }
 
   navigate(route, { replace = false } = {}) {
+    // Salir del reproductor siempre detiene la reproducción (Populares, búsqueda, géneros…)
+    if (route?.type !== 'watch' && this.hasActivePlayback()) {
+      this.stopPlayback({ reason: 'navigate' });
+    }
     const path = routePath(route);
     if (replace) {
-      history.replaceState(route, '', path);
+      history.replaceState({ ...route, ppmPushed: Boolean(history.state?.ppmPushed) }, '', path);
     } else if (path !== window.location.pathname) {
-      history.pushState(route, '', path);
+      // ppmPushed: la entrada anterior del historial pertenece a la app (history.back() es seguro)
+      history.pushState({ ...route, ppmPushed: true }, '', path);
+    }
+  }
+
+  hasActivePlayback() {
+    return Boolean(this.activeHash || this._pendingHash || this.activePlayback);
+  }
+
+  isCurrentPlaybackHash(hash) {
+    if (!hash) return false;
+    const h = hash.toLowerCase();
+    return this.activeHash === h || this._pendingHash === h;
+  }
+
+  isWatchViewVisible() {
+    return Boolean(this.ui.watchView && !this.ui.watchView.classList.contains('hidden'));
+  }
+
+  isFullscreen() {
+    return Boolean(
+      document.fullscreenElement
+      || document.webkitFullscreenElement
+      || this.activePlayback?.video?.webkitDisplayingFullscreen
+    );
+  }
+
+  exitFullscreenSafe() {
+    try {
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        const p = (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+        p?.catch?.(() => {});
+      }
+      const v = this.activePlayback?.video;
+      if (v?.webkitDisplayingFullscreen) v.webkitExitFullscreen?.();
+    } catch {
+      // ignore
+    }
+    try {
+      screen.orientation?.unlock?.();
+    } catch {
+      // ignore (no soportado / no bloqueado)
+    }
+  }
+
+  teardownVideoElement(video) {
+    if (!video) return;
+    try {
+      video.pause();
+      video.querySelectorAll('track').forEach((el) => el.remove());
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Detiene por completo la reproducción actual: vídeo, polling, timers, HLS,
+   * stream del backend (DELETE /api/torrent/:hash) y flags. Emite 'ppm:playback-stopped'.
+   * No cambia la ruta: usa leavePlayer()/goHome() para eso.
+   */
+  stopPlayback({ reason = 'user', releaseTorrent = true } = {}) {
+    detachPlayerExtras();
+    untrackVideoSession();
+    const playback = this.activePlayback;
+    const hash = this.activeHash || this._pendingHash || playback?.hash || null;
+    const hadPlayback = Boolean(hash || playback);
+    const video = playback?.video ?? null;
+    const position = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const duration = video && Number.isFinite(video.duration) ? video.duration : 0;
+    const wasStarted = this.playbackStarted;
+
+    // Invalida cualquier tarea async en curso (waitForTorrent, startPlayback, polling…)
+    this._playbackSession += 1;
+
+    this.exitFullscreenSafe();
+    this.clearPeerWait();
+    if (this._bootTimeout) {
+      clearTimeout(this._bootTimeout);
+      this._bootTimeout = null;
+    }
+    if (this.telemetryInterval) {
+      clearInterval(this.telemetryInterval);
+      this.telemetryInterval = null;
+    }
+    if (this._audioWatchInterval) {
+      clearInterval(this._audioWatchInterval);
+      this._audioWatchInterval = null;
+    }
+    if (this._waitingRecoveryTimer) {
+      clearTimeout(this._waitingRecoveryTimer);
+      this._waitingRecoveryTimer = null;
+    }
+    if (this._waitingReloadTimer) {
+      clearTimeout(this._waitingReloadTimer);
+      this._waitingReloadTimer = null;
+    }
+    this.destroyHls();
+
+    if (playback?.player) {
+      try { playback.player.destroy(); } catch { /* ignore */ }
+    } else {
+      this.teardownVideoElement(video);
+    }
+    this.activePlayback = null;
+    if (this.ui.mountPoint) this.ui.mountPoint.innerHTML = '';
+
+    this.removeAudioPicker();
+    this.removeSubtitlePicker();
+    const toolbar = this.ui.playerToolbar;
+    toolbar?.querySelector('.save-device-btn')?.remove();
+    toolbar?.classList.remove('visible');
+    this.resetPlayerOverlay();
+
+    this.playbackStarted = false;
+    this.playbackBooting = false;
+    this.activeHash = null;
+    this._pendingHash = null;
+    this.activeMagnet = null;
+    this._pollInFlight = false;
+    this._recoveringPlayback = false;
+    this._handledDownloadComplete = false;
+    this._saveInProgress = false;
+    this._subtitlesLoaded = false;
+    this._noAudioInStream = false;
+    this._torrent404Count = 0;
+    this._stallTicks = 0;
+    this._backendFailCount = 0;
+    this.subtitleTracks = null;
+    this.audioProbe = null;
+    this.activeTorrentName = null;
+    if (reason !== 'replace') {
+      // selectTorrent() rellena estos datos justo antes de processMagnet(); sólo limpiarlos al salir
+      this.activeMovie = null;
+      this.playbackProfile = null;
+    }
+    this.updateMetrics({ peers: 0, downloadSpeed: 0, uploadSpeed: 0, progress: 0 });
+    this.setUIState(false);
+
+    if (releaseTorrent && hash) {
+      const release = this.apiFetch(`/api/torrent/${hash}`, { method: 'DELETE', timeoutMs: 10000 })
+        .catch(() => {})
+        .then(() => {
+          if (this._releasePromise === release) this._releasePromise = null;
+        });
+      this._releasePromise = release;
+    }
+
+    if (hadPlayback) {
+      try {
+        window.dispatchEvent(new CustomEvent('ppm:playback-stopped', {
+          detail: { hash, reason, position, duration, started: wasStarted }
+        }));
+      } catch (err) {
+        console.warn('[Peñículas] ppm:playback-stopped listener error', err);
+      }
+    }
+    return hash;
+  }
+
+  /** Sale del reproductor (botón Volver / botón atrás de Android) y vuelve al catálogo. */
+  leavePlayer({ reason = 'user' } = {}) {
+    this.stopPlayback({ reason });
+    this.hideTorrentPicker();
+
+    const current = parseRoute(window.location.pathname, window.location.search);
+    if (current.type === 'watch' && history.state?.ppmPushed) {
+      // Volver a la vista anterior de la app (popstate -> handleRoute)
+      this.showHomeView();
+      history.back();
+      return;
+    }
+
+    // Llegada directa a /watch=… (sin historial propio): reemplazar por inicio
+    if (current.type === 'watch') {
+      history.replaceState({ type: 'home', ppmPushed: false }, '', '/');
+    }
+    this.showHomeView();
+    if (!this.ui.resultsList?.querySelector('.video-card')) {
+      void this.handleRoute(parseRoute(window.location.pathname, window.location.search));
+    }
+  }
+
+  /** Logo / marca: ir al inicio dentro de la app (sin recarga completa). */
+  goHome() {
+    if (this.hasActivePlayback()) this.stopPlayback({ reason: 'home' });
+    this.hideTorrentPicker();
+    if (window.location.pathname !== '/' || window.location.search) {
+      history.pushState({ type: 'home', ppmPushed: true }, '', '/');
+    }
+    void this.handleRoute({ type: 'home' });
+  }
+
+  async initNativeBackButton() {
+    if (!Capacitor.isNativePlatform()) return;
+    try {
+      this._backButtonHandle = await CapApp.addListener('backButton', ({ canGoBack }) => {
+        this.handleHardwareBack(canGoBack);
+      });
+    } catch (err) {
+      console.warn('[Peñículas] no se pudo registrar el botón atrás:', err);
+    }
+  }
+
+  handleHardwareBack(canGoBack) {
+    try {
+      if (this.isFullscreen()) {
+        this.exitFullscreenSafe();
+        return;
+      }
+      if (this.ui.torrentPanel && !this.ui.torrentPanel.classList.contains('hidden')) {
+        this.hideTorrentPicker();
+        return;
+      }
+      const settings = document.getElementById('settings-panel');
+      if (settings && !settings.classList.contains('hidden')) {
+        this.hideSettings();
+        return;
+      }
+      if (this.isAuxViewVisible()) {
+        if (history.state?.ppmPushed) history.back();
+        else this.goHome();
+        return;
+      }
+      if (this.ui.serverSetup && !this.ui.serverSetup.classList.contains('hidden')) {
+        this.hideServerSetup();
+        return;
+      }
+      if (this.ui.magnetPanel && !this.ui.magnetPanel.classList.contains('hidden')) {
+        this.ui.magnetPanel.classList.add('hidden');
+        this.ui.magnetToggle?.classList.remove('active');
+        return;
+      }
+      if (this.isWatchViewVisible() || this.hasActivePlayback()) {
+        this.leavePlayer({ reason: 'back-button' });
+        return;
+      }
+      if (canGoBack) {
+        history.back();
+        return;
+      }
+      CapApp.exitApp().catch(() => CapApp.minimizeApp?.().catch(() => {}));
+    } catch (err) {
+      console.error('[Peñículas] backButton', err);
     }
   }
 
   async handleRoute(route) {
-    if (this._handlingRoute) return;
+    // Sin bloqueo exclusivo: antes un 'watch' en curso (hasta 120 s esperando el torrent)
+    // hacía ignorar el popstate de "atrás" y dejaba al usuario atrapado en el reproductor.
+    const seq = ++this._routeSeq;
     this._handlingRoute = true;
     try {
+      if (route.type !== 'watch') {
+        if (this.hasActivePlayback()) this.stopPlayback({ reason: 'route' });
+        // Aunque la carga del catálogo falle, no dejar visible el reproductor vacío
+        this.showHomeView();
+      }
       switch (route.type) {
         case 'search':
           if (route.query) {
@@ -210,6 +509,15 @@ class P2PStreamController {
         case 'browse':
           await this.browseCatalog({ fromRoute: true });
           break;
+        case 'library':
+          this.showLibraryView('list', { fromRoute: true });
+          break;
+        case 'history':
+          this.showLibraryView('history', { fromRoute: true });
+          break;
+        case 'downloads':
+          this.showDownloadsView({ fromRoute: true });
+          break;
         case 'latino':
           await this.browseLatinoCatalog({ fromRoute: true });
           break;
@@ -217,17 +525,21 @@ class P2PStreamController {
           await this.browseGenreFromRoute(route.id);
           break;
         case 'watch':
+          if (this.isCurrentPlaybackHash(route.hash)) {
+            this.showWatchView();
+            break;
+          }
           await this.playFromHash(route.hash);
           break;
         default:
           this.showHomeView();
-          this.hideResults();
+          await this.browseCatalog({ fromRoute: true });
           break;
       }
     } catch (err) {
       this.log(err.message, true);
     } finally {
-      this._handlingRoute = false;
+      if (seq === this._routeSeq) this._handlingRoute = false;
     }
   }
 
@@ -255,9 +567,24 @@ class P2PStreamController {
   }
 
   async playFromHash(hash) {
-    const magnetURI = makeMagnet(hash, 'Stream');
+    this.activeMovie = null;
+    this.playbackProfile = null;
+    // Recarga o enlace directo: recuperar el título del historial si ya se vio.
+    const known = getWatchHistory().find((e) => e.hash?.toLowerCase() === String(hash).toLowerCase());
+    const title = known?.title || 'Reproducción directa';
+    if (known?.title) {
+      this.activeMovie = {
+        title: known.title,
+        year: known.year,
+        genres: known.genres,
+        imdb_code: known.imdb,
+        medium_cover_image: known.cover,
+        source: known.source
+      };
+    }
+    const magnetURI = makeMagnet(hash, known?.title || 'Stream');
     this.ui.magnetInput.value = magnetURI;
-    await this.processMagnet(magnetURI, 'Reproducción directa', { fromRoute: true });
+    await this.processMagnet(magnetURI, title, { fromRoute: true });
   }
 
   bindEvents() {
@@ -266,11 +593,12 @@ class P2PStreamController {
     this.ui.latinoBtn?.addEventListener('click', () => this.browseLatinoCatalog());
     this.ui.streamBtn?.addEventListener('click', () => {
       this.playbackProfile = null;
+      this.activeMovie = null;
       this.processMagnet(this.ui.magnetInput.value.trim());
     });
 
-    this.ui.searchInput?.addEventListener('keypress', (e) => {
-      if (e.key === 'Enter') this.executeSearch();
+    this.ui.searchInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) this.executeSearch();
     });
 
     this.ui.resultsClose?.addEventListener('click', () => this.hideResults());
@@ -296,16 +624,573 @@ class P2PStreamController {
       document.body.classList.toggle('sidebar-toggled');
     });
 
+    document.querySelectorAll('[data-proxy]').forEach((el) => {
+      el.addEventListener('click', () => document.getElementById(el.dataset.proxy)?.click());
+    });
+
+    document.getElementById('watch-back')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      this.leavePlayer({ reason: 'back' });
+    });
+
+    // El logo hacía una navegación completa a "/" (recarga; en el APK puede romper el WebView)
+    document.querySelectorAll('a.brand').forEach((link) => {
+      link.addEventListener('click', (e) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        this.goHome();
+      });
+    });
+
     window.addEventListener('beforeunload', () => this.cleanup());
   }
 
+  // ================= Funciones nuevas: historial, reanudar, descargas, recomendaciones =================
+
+  initFeatures() {
+    this.downloads = createDownloadsClient({
+      fetchJson: (p) => this.fetchJson(p),
+      apiFetch: (p, o) => appApiFetch(p, o),
+      apiUrl
+    });
+    this.initDownloadWatcher();
+
+    if (this.ui.searchInput) {
+      attachSearchHistory(this.ui.searchInput, { onPick: () => this.executeSearch() });
+    }
+
+    document.getElementById('downloads-btn')?.addEventListener('click', () => this.showDownloadsView());
+    document.querySelectorAll('[data-nav]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.nav;
+        if (target === 'downloads') return this.showDownloadsView();
+        if (target === 'library') return this.showLibraryView();
+        if (target === 'search') {
+          if (this.hasActivePlayback()) this.stopPlayback({ reason: 'nav' });
+          this.showHomeView();
+          this.ui.searchInput?.focus();
+          this.setBottomNav('search');
+          return;
+        }
+        this.goHome();
+      });
+    });
+
+    window.addEventListener('ppm:playback-started', (e) => this.onPlaybackStarted(e.detail || {}));
+    window.addEventListener('ppm:playback-stopped', () => {
+      this._detachPlaybackExtras?.();
+      this._detachPlaybackExtras = null;
+      this.refreshContinue();
+    });
+
+    this.refreshContinue();
+  }
+
+  setBottomNav(target) {
+    document.querySelectorAll('.bottom-nav-item').forEach((b) => {
+      b.classList.toggle('active', b.dataset.nav === target);
+    });
+    document.getElementById('downloads-btn')?.classList.toggle('active', target === 'downloads');
+    document.getElementById('library-btn')?.classList.toggle('active', target === 'library' && this._libTab !== 'history');
+    document.getElementById('history-btn')?.classList.toggle('active', target === 'library' && this._libTab === 'history');
+  }
+
+  onPlaybackStarted({ hash, video }) {
+    this._detachPlaybackExtras?.();
+    if (!video || !hash) return;
+    const movie = this.activeMovie || {};
+    const detachResume = attachResume(video, { hash, movie: { ...movie, hash } });
+
+    const recMovie = this._recMovie;
+    let long = false;
+    let done = false;
+    const onTime = () => {
+      const d = video.duration;
+      if (!recMovie || !d || !Number.isFinite(d)) return;
+      const r = video.currentTime / d;
+      if (!long && r > 0.5) { long = true; rec.recordSignal(recMovie, 'watched_long'); }
+      if (!done && r > 0.92) { done = true; rec.recordSignal(recMovie, 'completed'); }
+    };
+    video.addEventListener('timeupdate', onTime);
+
+    let dl = null;
+    const torrent = this._activeTorrent;
+    const meta = document.querySelector('#watch-view .watch-meta');
+    if (torrent && String(torrent.hash).toLowerCase() === String(hash).toLowerCase() && meta) {
+      meta.querySelector('.dl-toolbar-slot')?.remove();
+      const slot = document.createElement('div');
+      slot.className = 'dl-toolbar-slot';
+      meta.appendChild(slot);
+      dl = renderDownloadButton(slot, { movie: recMovie || movie, torrent, client: this.downloads });
+    }
+
+    this._detachPlaybackExtras = () => {
+      detachResume?.();
+      video.removeEventListener('timeupdate', onTime);
+      dl?.destroy?.();
+      document.querySelector('#watch-view .dl-toolbar-slot')?.remove();
+    };
+  }
+
+  refreshContinue() {
+    const el = document.getElementById('continue-row');
+    if (!el) return;
+    const count = renderContinueWatching(el, {
+      onPlay: (entry) => this.playHistoryEntry(entry)
+    });
+    el.classList.toggle('hidden', !count);
+  }
+
+  playHistoryEntry(entry) {
+    if (!entry?.hash) return;
+    if (this.playOfflineIfDownloaded(entry.hash)) return;
+    this.playbackProfile = null;
+    this._recMovie = null;
+    this._activeTorrent = null;
+    this.activeMovie = {
+      imdb: entry.imdb ?? null,
+      title: entry.title,
+      year: entry.year ?? null,
+      cover: entry.cover ?? null,
+      genres: entry.genres ?? [],
+      source: entry.source ?? null
+    };
+    this.navigate({ type: 'watch', hash: entry.hash });
+    void this.processMagnet(makeMagnet(entry.hash, entry.title || 'Stream'), entry.title || 'Reproducción', { fromRoute: true });
+  }
+
+  async refreshForYou() {
+    const el = document.getElementById('foryou-row');
+    if (!el) return;
+    if (this.catalogMode !== 'browse') {
+      el.classList.add('hidden');
+      return;
+    }
+    const token = (this._forYouToken = (this._forYouToken || 0) + 1);
+    try {
+      const movies = await rec.buildForYou((p) => this.fetchBrowsePage(p), { pages: 2, limit: 18 });
+      if (token !== this._forYouToken || this.catalogMode !== 'browse') return;
+      rec.renderForYouRow(el, movies, { onPick: (mv) => this.showTorrentPicker(mv) });
+      el.classList.toggle('hidden', !movies.length);
+    } catch (err) {
+      console.warn('[Peñículas] Para ti:', err);
+      el.classList.add('hidden');
+    }
+  }
+
+  updateHomeRows() {
+    const isBrowse = this.catalogMode === 'browse';
+    document.getElementById('continue-row')?.classList.toggle('hidden', !isBrowse);
+    if (isBrowse) {
+      this.refreshContinue();
+      void this.refreshForYou();
+    } else {
+      document.getElementById('foryou-row')?.classList.add('hidden');
+    }
+  }
+
+  showDownloadsView({ fromRoute = false } = {}) {
+    if (!fromRoute) this.navigate({ type: 'downloads' });
+    if (this.hasActivePlayback()) this.stopPlayback({ reason: 'downloads' });
+    this.hideTorrentPicker();
+    this.ui.homeView?.classList.add('hidden');
+    this.ui.watchView?.classList.add('hidden');
+    document.body.classList.remove('is-watching');
+    document.getElementById('library-view')?.classList.add('hidden');
+    const el = document.getElementById('downloads-view');
+    if (!el) return;
+    el.classList.remove('hidden');
+    this._detachDownloads?.();
+    this._detachDownloads = renderDownloadsView(el, {
+      client: this.downloads,
+      onPlay: (item) => playDownload(item, this.downloads)
+    });
+    this.setBottomNav('downloads');
+    this.ui.resultsList && this.setCatalogButtons(null);
+  }
+
+  /**
+   * Avisa cuando una descarga termina o falla, aunque no estés en la pantalla Descargas.
+   * Sondea rápido solo mientras hay algo descargándose.
+   */
+  initDownloadWatcher() {
+    const known = new Map();
+    let timer = null;
+    let first = true;
+    const schedule = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(tick, ms);
+    };
+    const tick = async () => {
+      let list;
+      try {
+        list = await this.downloads.list();
+      } catch {
+        schedule(30000);
+        return;
+      }
+      let active = false;
+      this._downloadIndex = new Map(list.map((d) => [d.hash, d]));
+      for (const d of list) {
+        const prev = known.get(d.hash);
+        if (!first && prev && prev !== d.status) {
+          if (d.status === 'completed') this.notifyDownload(d, 'done');
+          else if (d.status === 'error') this.notifyDownload(d, 'error');
+        }
+        known.set(d.hash, d.status);
+        if (d.status === 'downloading' || d.status === 'queued') active = true;
+      }
+      first = false;
+      this.updateDownloadsBadge(list);
+      schedule(active ? 6000 : 60000);
+    };
+    this.downloads.subscribe(() => schedule(800));
+    schedule(2500);
+  }
+
+  /** Si esa versión ya está descargada y completa, reproducirla desde el disco (sin peers ni espera). */
+  playOfflineIfDownloaded(hash) {
+    const d = this._downloadIndex?.get(String(hash || '').toLowerCase());
+    if (!d || d.status !== 'completed') return false;
+    this.hideTorrentPicker();
+    playDownload(d, this.downloads);
+    this.log('Reproduciendo tu copia descargada (sin conexión).');
+    return true;
+  }
+
+  notifyDownload(d, kind) {
+    const title = d.title || 'Película';
+    const msg = kind === 'done' ? `«${title}» ya está disponible sin conexión.` : `Falló la descarga de «${title}».`;
+    this.log(msg, kind === 'error');
+    try {
+      if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+        const n = new Notification(kind === 'done' ? 'Descarga completada' : 'Error de descarga', {
+          body: msg,
+          icon: '/icon.png',
+          silent: kind !== 'done'
+        });
+        n.onclick = () => {
+          window.focus();
+          this.showDownloadsView();
+          n.close();
+        };
+      }
+    } catch {
+      // sin notificaciones del sistema
+    }
+  }
+
+  /** Número de descargas en curso sobre el icono de Descargas (barra lateral y barra inferior). */
+  updateDownloadsBadge(list) {
+    const n = list.filter((d) => d.status === 'downloading' || d.status === 'queued').length;
+    document.querySelectorAll('#downloads-btn, .bottom-nav-item[data-nav="downloads"]').forEach((el) => {
+      let b = el.querySelector('.nav-badge');
+      if (!n) {
+        b?.remove();
+        return;
+      }
+      if (!b) {
+        b = document.createElement('span');
+        b.className = 'nav-badge';
+        el.appendChild(b);
+      }
+      b.textContent = String(n);
+      b.setAttribute('aria-label', `${n} en curso`);
+    });
+  }
+
+  hideDownloadsView() {
+    this._detachDownloads?.();
+    this._detachDownloads = null;
+    document.getElementById('downloads-view')?.classList.add('hidden');
+    document.getElementById('library-view')?.classList.add('hidden');
+  }
+
+  isAuxViewVisible() {
+    return ['downloads-view', 'library-view']
+      .some((id) => !document.getElementById(id)?.classList.contains('hidden'));
+  }
+
+  // ================= Mi lista, ficha, filtros, ajustes =================
+
+  initExtras() {
+    this.filters = { sort: 'popular', uhd: false, hd: false, top: false, es: false };
+
+    document.getElementById('library-btn')?.addEventListener('click', () => this.showLibraryView('list'));
+    document.getElementById('history-btn')?.addEventListener('click', () => this.showLibraryView('history'));
+    document.querySelectorAll('.library-tab').forEach((b) => {
+      b.addEventListener('click', () => {
+        this.setLibraryTab(b.dataset.libTab);
+        this.navigate({ type: this._libTab === 'history' ? 'history' : 'library' }, { replace: true });
+      });
+    });
+
+    // Escape cierra lo que esté encima (ajustes, ficha, panel magnet).
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (document.querySelector('.dl-player')) return; // el reproductor offline gestiona su Escape
+      const settings = document.getElementById('settings-panel');
+      if (settings && !settings.classList.contains('hidden')) {
+        e.preventDefault();
+        this.hideSettings();
+        document.getElementById('settings-btn')?.focus();
+        return;
+      }
+      if (this.ui.torrentPanel && !this.ui.torrentPanel.classList.contains('hidden')) {
+        e.preventDefault();
+        this.hideTorrentPicker();
+        return;
+      }
+      if (this.ui.magnetPanel && !this.ui.magnetPanel.classList.contains('hidden')) {
+        e.preventDefault();
+        this.ui.magnetPanel.classList.add('hidden');
+        this.ui.magnetToggle?.classList.remove('active');
+      }
+    });
+    document.getElementById('history-filter')?.addEventListener('input', () => this.renderHistory());
+    document.getElementById('history-clear')?.addEventListener('click', () => {
+      if (!window.confirm('¿Borrar todo el historial de reproducción? También se perderá "Seguir viendo".')) return;
+      clearWatchHistory();
+    });
+    window.addEventListener('ppm:watch-history-changed', () => {
+      if (this.isLibraryVisible()) this.renderHistory();
+    });
+    document.getElementById('settings-btn')?.addEventListener('click', () => this.showSettings());
+    document.querySelectorAll('[data-close-settings]').forEach((el) => {
+      el.addEventListener('click', () => this.hideSettings());
+    });
+
+    document.getElementById('sort-select')?.addEventListener('change', (e) => {
+      this.filters.sort = e.target.value;
+      this.rerenderResults();
+    });
+    document.querySelectorAll('.filter-chip[data-filter]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const key = chip.dataset.filter;
+        this.filters[key] = !this.filters[key];
+        if (key === 'uhd' && this.filters.uhd) this.filters.hd = false;
+        if (key === 'hd' && this.filters.hd) this.filters.uhd = false;
+        document.querySelectorAll('.filter-chip[data-filter]').forEach((c) => {
+          c.classList.toggle('active', Boolean(this.filters[c.dataset.filter]));
+          c.setAttribute('aria-pressed', this.filters[c.dataset.filter] ? 'true' : 'false');
+        });
+        this.rerenderResults();
+        requestAnimationFrame(() => this.maybeAutoLoadMore());
+      });
+    });
+    document.getElementById('surprise-btn')?.addEventListener('click', () => this.surpriseMe());
+
+    // Ajustes
+    document.querySelectorAll('.segmented[data-setting]').forEach((group) => {
+      group.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-value]');
+        if (!btn) return;
+        setSettings({ [group.dataset.setting]: btn.dataset.value });
+        this.syncSettingsUI();
+      });
+    });
+    document.querySelectorAll('[data-clear]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const what = btn.dataset.clear;
+        const labels = {
+          search: '¿Borrar el historial de búsqueda?',
+          watch: '¿Borrar "Seguir viendo" y el historial de reproducción?',
+          taste: '¿Reiniciar las recomendaciones? "Para ti" empezará de cero.',
+          favorites: '¿Vaciar Mi lista?'
+        };
+        if (!window.confirm(labels[what] || '¿Seguro?')) return;
+        if (what === 'search') clearSearches();
+        if (what === 'watch') { clearWatchHistory(); this.refreshContinue(); }
+        if (what === 'taste') { rec.resetProfile(); localStorage.removeItem('ppm_dismissed'); }
+        if (what === 'favorites') clearFavorites();
+        this.log('Listo.');
+      });
+    });
+
+    initBackup({ log: (msg, err) => this.log(msg, err) });
+    initSessionExtras({ searchInput: this.ui.searchInput });
+
+    window.addEventListener('ppm:favorites-changed', () => {
+      if (!document.getElementById('library-view')?.classList.contains('hidden')) this.renderLibrary();
+    });
+  }
+
+  getDismissed() {
+    try { return JSON.parse(localStorage.getItem('ppm_dismissed') || '[]'); } catch { return []; }
+  }
+
+  isDismissed(movie) {
+    const key = rec.movieKey(movie);
+    return Boolean(key) && this.getDismissed().includes(key);
+  }
+
+  dismissMovie(movie) {
+    const key = rec.movieKey(movie);
+    if (!key) return;
+    const list = [key, ...this.getDismissed().filter((k) => k !== key)].slice(0, 500);
+    localStorage.setItem('ppm_dismissed', JSON.stringify(list));
+    rec.recordSignal(movie, 'dismiss');
+    this.hideTorrentPicker();
+    this.rerenderResults();
+    if (this.catalogMode === 'browse') void this.refreshForYou();
+    this.log('Vale, no te la volveremos a mostrar.');
+  }
+
+  renderMovieDetails(movie, display) {
+    const el = document.getElementById('torrent-details');
+    const related = document.getElementById('torrent-related');
+    if (!el) return;
+    const token = (this._detailsToken = (this._detailsToken || 0) + 1);
+    const view = renderDetails(el, movie, {
+      title: display.main,
+      subtitle: display.sub,
+      favorite: isFavorite(movie),
+      onFavorite: () => {
+        const on = toggleFavorite(movie);
+        this.log(on ? 'Añadida a Mi lista' : 'Quitada de Mi lista');
+        return on;
+      },
+      onShare: async () => {
+        const r = await shareMovie(movie, display.main);
+        if (r === 'copied') this.log('Copiado al portapapeles');
+        if (r === 'failed') this.log('No se pudo compartir', true);
+      },
+      onDismiss: () => this.dismissMovie(movie)
+    });
+    if (related) { related.innerHTML = ''; related.classList.add('hidden'); }
+
+    if (movie.imdb_code) {
+      this.fetchJson(`/api/movie/${encodeURIComponent(movie.imdb_code)}`)
+        .then((d) => { if (token === this._detailsToken) view.update(d?.data?.movie); })
+        .catch(() => { if (token === this._detailsToken) view.update(null); });
+    }
+
+    const genres = (movie.genres?.length ? movie.genres : movie._genreHint ? [movie._genreHint] : []).join(',');
+    const id = movie.imdb_code || (genres ? 'x0' : '');
+    if (!id || !related) return;
+    const q = genres ? `&genres=${encodeURIComponent(genres)}` : '';
+    this.fetchJson(`/api/movie/${encodeURIComponent(movie.imdb_code || '1')}/related?limit=12${q}`)
+      .then((d) => {
+        if (token !== this._detailsToken) return;
+        const self = rec.movieKey(movie);
+        const list = (d?.data?.movies || [])
+          .filter((m) => rec.movieKey(m) !== self && this.hasAnySeeds(m) && !this.isDismissed(m));
+        if (!list.length) return;
+        rec.renderForYouRow(related, list, { title: 'Similares', onPick: (m) => this.showTorrentPicker(m) });
+        related.classList.remove('hidden');
+      })
+      .catch(() => {});
+  }
+
+  surpriseMe() {
+    const pool = (this._allMovies || []).filter((m) => this.hasAnySeeds(m) && this.movieMatchesFilters(m));
+    if (!pool.length) {
+      this.log('Carga algún catálogo primero.', true);
+      return;
+    }
+    const ranked = rec.rankMovies(pool, { limit: 15, diversity: 0.5 });
+    const pick = ranked[Math.floor(Math.random() * ranked.length)] || pool[0];
+    this.showTorrentPicker(pick);
+  }
+
+  showLibraryView(tab = this._libTab || 'list', { fromRoute = false } = {}) {
+    this._libTab = tab;
+    if (!fromRoute) this.navigate({ type: tab === 'history' ? 'history' : 'library' });
+    if (this.hasActivePlayback()) this.stopPlayback({ reason: 'library' });
+    this.hideTorrentPicker();
+    this.hideDownloadsView();
+    this.ui.homeView?.classList.add('hidden');
+    this.ui.watchView?.classList.add('hidden');
+    document.body.classList.remove('is-watching');
+    document.getElementById('library-view')?.classList.remove('hidden');
+    this.renderLibrary();
+    this.setBottomNav('library');
+    this.setCatalogButtons(null);
+  }
+
+  setLibraryTab(tab) {
+    this._libTab = tab === 'history' ? 'history' : 'list';
+    const isHist = this._libTab === 'history';
+    document.querySelectorAll('.library-tab').forEach((b) => {
+      const on = b.dataset.libTab === this._libTab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    document.getElementById('library-pane-list')?.classList.toggle('hidden', isHist);
+    document.getElementById('library-pane-history')?.classList.toggle('hidden', !isHist);
+    const title = document.getElementById('library-title');
+    if (title) title.textContent = isHist ? 'Historial' : 'Mi lista';
+    document.getElementById('history-btn')?.classList.toggle('active', isHist && this.isLibraryVisible());
+    document.getElementById('library-btn')?.classList.toggle('active', !isHist && this.isLibraryVisible());
+  }
+
+  isLibraryVisible() {
+    return !document.getElementById('library-view')?.classList.contains('hidden');
+  }
+
+  renderHistory() {
+    const listEl = document.getElementById('history-list');
+    if (!listEl) return;
+    const query = document.getElementById('history-filter')?.value || '';
+    const n = renderWatchHistory(listEl, { query, onPlay: (entry) => this.playHistoryEntry(entry) });
+    const st = watchHistoryStats();
+    const empty = document.getElementById('history-empty');
+    if (empty) {
+      empty.textContent = st.total && !n ? 'Nada coincide con esa búsqueda.' : 'Todavía no has visto nada. Lo que reproduzcas aparecerá aquí.';
+      empty.classList.toggle('hidden', n > 0);
+    }
+    const sum = document.getElementById('history-summary');
+    if (sum) {
+      sum.textContent = st.total
+        ? `${st.total} ${st.total === 1 ? 'título' : 'títulos'} · ${st.done} ${st.done === 1 ? 'vista' : 'vistas'}${st.hours ? ` · ${String(st.hours).replace('.', ',')} h` : ''}`
+        : '';
+    }
+    document.getElementById('history-clear')?.classList.toggle('hidden', !st.total);
+    document.getElementById('history-filter')?.classList.toggle('hidden', st.total < 6);
+  }
+
+  renderLibrary() {
+    this.setLibraryTab(this._libTab || 'list');
+    this.renderHistory();
+    const list = document.getElementById('library-list');
+    const empty = document.getElementById('library-empty');
+    if (!list) return;
+    const favs = getFavorites();
+    list.innerHTML = '';
+    favs.forEach((f) => list.appendChild(this.buildCard(f.movie)));
+    empty?.classList.toggle('hidden', favs.length > 0);
+  }
+
+  showSettings() {
+    this.syncSettingsUI();
+    document.getElementById('settings-panel')?.classList.remove('hidden');
+  }
+
+  hideSettings() {
+    document.getElementById('settings-panel')?.classList.add('hidden');
+  }
+
+  syncSettingsUI() {
+    const st = getSettings();
+    document.querySelectorAll('.segmented[data-setting]').forEach((group) => {
+      group.querySelectorAll('button[data-value]').forEach((b) => {
+        const on = st[group.dataset.setting] === b.dataset.value;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    });
+  }
+
   showHomeView() {
+    this.hideDownloadsView();
+    if (!document.activeElement || document.activeElement !== this.ui.searchInput) this.setBottomNav('home');
     this.ui.watchView?.classList.add('hidden');
     this.ui.homeView?.classList.remove('hidden');
     document.body.classList.remove('is-watching');
   }
 
   showWatchView() {
+    this.hideDownloadsView();
     this.ui.homeView?.classList.add('hidden');
     this.ui.watchView?.classList.remove('hidden');
     document.body.classList.add('is-watching');
@@ -320,6 +1205,8 @@ class P2PStreamController {
   }
 
   hideTorrentPicker() {
+    this._pickerDl?.forEach((d) => d?.destroy?.());
+    this._pickerDl = [];
     this.ui.torrentPanel.classList.add('hidden');
     this.ui.torrentList.innerHTML = '';
     this.ui.torrentPanel.querySelector('.torrent-audio-slot')?.remove();
@@ -422,54 +1309,145 @@ class P2PStreamController {
     return `${channels}${codec}`;
   }
 
+  /** Entrada del historial de reproducción para una película (por IMDb o por hash de torrent). */
+  watchFor(movie) {
+    if (!this._watchIdx) {
+      const idx = new Map();
+      for (const e of getWatchHistory()) {
+        if (e.imdb && !idx.has(`i:${e.imdb}`)) idx.set(`i:${e.imdb}`, e);
+        if (e.hash) idx.set(`h:${String(e.hash).toLowerCase()}`, e);
+      }
+      this._watchIdx = idx;
+      if (!this._watchIdxBound) {
+        this._watchIdxBound = true;
+        window.addEventListener('ppm:watch-history-changed', () => { this._watchIdx = null; });
+      }
+    }
+    if (movie.imdb_code && this._watchIdx.has(`i:${movie.imdb_code}`)) return this._watchIdx.get(`i:${movie.imdb_code}`);
+    for (const t of movie.torrents ?? []) {
+      const e = t.hash && this._watchIdx.get(`h:${String(t.hash).toLowerCase()}`);
+      if (e) return e;
+    }
+    return null;
+  }
+
+  /** Tarjeta de póster para cualquier rejilla. */
+  buildCard(movie) {
+    const torrents = this.getViableTorrents(movie);
+    const best = torrents[0];
+    const li = document.createElement('li');
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'video-card';
+
+    const cover = movie.medium_cover_image;
+    const thumb = cover
+      ? `<img class="thumb-bg" src="${this.escapeAttr(cover)}" alt="" aria-hidden="true" loading="lazy">
+         <img class="thumb-poster" src="${this.escapeAttr(cover)}" alt="" loading="lazy">`
+      : `<div class="thumb-placeholder">${movie.source === 'latino' ? 'SIN PÓSTER · ES' : 'SIN PÓSTER'}</div>`;
+
+    const year = movie.year ? `${movie.year}` : '';
+    const rating = Number(movie.rating) > 0 ? `★ ${movie.rating}` : '';
+    const watch = this.watchFor(movie);
+    const wp = watch ? (watch.completed ? 1 : watch.duration ? Math.min(1, watch.position / watch.duration) : 0) : 0;
+    const watchHtml = !watch ? ''
+      : wp >= 0.95 ? '<span class="thumb-watched">Vista</span>'
+        : (wp > 0.01 || watch.position > 30) ? `<span class="thumb-progress" aria-label="Vista al ${Math.round(wp * 100)}%"><span style="width:${Math.max(3, Math.round(wp * 100))}%"></span></span>` : '';
+    const meta = [year, rating].filter(Boolean).join(' · ');
+    const qualities = [...new Set(torrents.map((t) => t.quality))];
+    const topQuality = qualities[0] ?? '';
+
+    item.innerHTML = `
+      <div class="video-card-thumb">
+        ${thumb}
+        ${this.sourceBadge(movie)}
+        ${isFavorite(movie) ? '<span class="thumb-fav" aria-label="En Mi lista"><svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10Z"/></svg></span>' : ''}
+        ${topQuality ? `<span class="thumb-quality">${this.escapeHtml(String(topQuality))}</span>` : ''}
+        ${watchHtml}
+      </div>
+      <div class="video-card-body">
+        ${this.titleHtml(movie)}
+        ${meta ? `<p class="video-card-meta">${this.escapeHtml(meta)}</p>` : ''}
+        <p class="video-card-seeds">${torrents.length} versión(es) · ${this.escapeHtml(qualities.join(', '))} · máx. ${Number(best?.seeds) || 0} seeds</p>
+      </div>
+    `;
+    item.addEventListener('click', () => this.showTorrentPicker(movie));
+    li.appendChild(item);
+    return li;
+  }
+
+  movieMatchesFilters(movie) {
+    const f = this.filters || {};
+    if (this.isDismissed?.(movie)) return false;
+    const qs = this.getViableTorrents(movie).map((t) => t.quality);
+    if (f.uhd && !qs.includes('2160p')) return false;
+    if (f.hd && !qs.some((q) => q === '1080p' || q === '2160p')) return false;
+    if (f.top && !(Number(movie.rating) >= 7)) return false;
+    if (f.es && movie.source !== 'latino') return false;
+    return true;
+  }
+
+  sortMovies(list) {
+    const sort = this.filters?.sort || 'popular';
+    if (sort === 'popular') return list;
+    const seeds = (m) => this.getViableTorrents(m)[0]?.seeds ?? 0;
+    const by = {
+      rating: (a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0) || seeds(b) - seeds(a),
+      year: (a, b) => (Number(b.year) || 0) - (Number(a.year) || 0) || seeds(b) - seeds(a),
+      seeds: (a, b) => seeds(b) - seeds(a)
+    }[sort];
+    return by ? [...list].sort(by) : list;
+  }
+
+  hasActiveFilters() {
+    const f = this.filters || {};
+    return f.sort !== 'popular' || f.uhd || f.hd || f.top || f.es;
+  }
+
+  /** Vuelve a pintar toda la rejilla aplicando orden y filtros. */
+  rerenderResults() {
+    const list = this.ui.resultsList;
+    list.innerHTML = '';
+    const shown = this.sortMovies((this._allMovies || []).filter((m) => this.movieMatchesFilters(m)));
+    shown.forEach((m) => list.appendChild(this.buildCard(m)));
+    if (!shown.length && (this._allMovies || []).length) {
+      const li = document.createElement('li');
+      li.className = 'grid-empty';
+      li.textContent = 'Ninguna película coincide con los filtros.';
+      list.appendChild(li);
+    }
+  }
+
   appendResults(movies) {
     movies.forEach((movie) => {
-      const torrents = this.getViableTorrents(movie);
-      const best = torrents[0];
-      const li = document.createElement('li');
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = 'video-card';
-
-      const cover = movie.medium_cover_image;
-      const thumb = cover
-        ? `<img class="thumb-bg" src="${cover}" alt="" aria-hidden="true" loading="lazy">
-           <img class="thumb-poster" src="${cover}" alt="" loading="lazy">`
-        : `<div class="thumb-placeholder">${movie.source === 'latino' ? 'SIN PÓSTER · ES' : 'SIN PÓSTER'}</div>`;
-
-      const year = movie.year ? `${movie.year}` : '';
-      const rating = movie.rating != null ? `★ ${movie.rating}` : '';
-      const meta = [year, rating].filter(Boolean).join(' · ');
-      const qualities = [...new Set(torrents.map((t) => t.quality))];
-      const topQuality = qualities[0] ?? '';
-
-      item.innerHTML = `
-        <div class="video-card-thumb">
-          ${thumb}
-          ${this.sourceBadge(movie)}
-          ${topQuality ? `<span class="thumb-quality">${topQuality}</span>` : ''}
-        </div>
-        <div class="video-card-body">
-          ${this.titleHtml(movie)}
-          ${meta ? `<p class="video-card-meta">${meta}</p>` : ''}
-          <p class="video-card-seeds">${torrents.length} versión(es) · ${qualities.join(', ')} · máx. ${best.seeds} seeds</p>
-        </div>
-      `;
-      item.addEventListener('click', () => this.showTorrentPicker(movie));
-      li.appendChild(item);
-      this.ui.resultsList.appendChild(li);
+      if (this.catalogMode === 'genre' && this.activeGenreId && !movie.genres?.length) {
+        movie._genreHint = this.activeGenreId;
+      }
     });
+    this._allMovies = [...(this._allMovies || []), ...movies];
+    if ((this.filters?.sort || 'popular') !== 'popular') {
+      this.rerenderResults();
+      return;
+    }
+    this.ui.resultsList.querySelector('.grid-empty')?.remove();
+    movies.filter((m) => this.movieMatchesFilters(m))
+      .forEach((m) => this.ui.resultsList.appendChild(this.buildCard(m)));
   }
 
   renderResults(movies, title, { showLoadMore = false } = {}) {
-    this.showHomeView();
+    // Una búsqueda/catálogo que termina tarde no debe tapar el reproductor activo ni Descargas
+    const inDownloads = this.isAuxViewVisible();
+    if (!this.hasActivePlayback() && !inDownloads) this.showHomeView();
     this.ui.homeEmpty?.classList.add('hidden');
-    this.ui.resultsTitle.textContent = title;
+    this.setResultsTitle(title);
     this.ui.resultsList.innerHTML = '';
+    this._allMovies = [];
     this.appendResults(movies);
+    this._autoLoadFails = 0;
     this.ui.loadMoreBtn.classList.toggle('hidden', !showLoadMore);
     this.ui.resultsPanel.classList.remove('hidden');
     this.ui.torrentPanel.classList.add('hidden');
+    this.updateHomeRows();
   }
 
   showTorrentPicker(movie) {
@@ -480,7 +1458,17 @@ class P2PStreamController {
       return;
     }
 
+    rec.recordSignal(movie, this.catalogMode === 'search' ? 'search_click' : 'view_details');
+    this._pickerDl?.forEach((d) => d?.destroy?.());
+    this._pickerDl = [];
+
     this.ui.torrentTitle.textContent = display.main;
+    this.renderMovieDetails(movie, display);
+    const prefQ = getSettings().quality;
+    if (prefQ && prefQ !== 'auto') {
+      const i = torrents.findIndex((t) => t.quality === prefQ);
+      if (i > 0) torrents.unshift(torrents.splice(i, 1)[0]);
+    }
     this.ui.torrentList.innerHTML = '';
     this.ui.torrentPanel.querySelector('.torrent-audio-slot')?.remove();
 
@@ -493,16 +1481,32 @@ class P2PStreamController {
       const dualHint = torrent.type === 'latino' ? ' · latino' : torrent.audio_channels === 'dual' ? ' · dual EN/ES' : '';
 
       item.innerHTML = `
-        <span class="torrent-badge">${torrent.quality}</span>
+        <span class="torrent-badge">${this.escapeHtml(String(torrent.quality ?? ''))}</span>
         <div class="torrent-info">
-          <div class="torrent-title">${torrent.type || 'web'} · ${torrent.size || '?'}</div>
-          <div class="torrent-meta">Audio ${this.formatAudio(torrent)}${dualHint}</div>
-          <div class="torrent-seeds">${torrent.seeds} seeds · ${torrent.peers ?? 0} peers</div>
+          <div class="torrent-title">${this.escapeHtml(String(torrent.type || 'web'))} · ${this.escapeHtml(String(torrent.size || '?'))}</div>
+          <div class="torrent-meta">Audio ${this.escapeHtml(this.formatAudio(torrent))}${dualHint}</div>
+          <div class="torrent-seeds">${Number(torrent.seeds) || 0} seeds · ${Number(torrent.peers) || 0} peers</div>
         </div>
       `;
 
       item.addEventListener('click', () => this.selectTorrent(movie, torrent));
+      li.className = 'torrent-row';
       li.appendChild(item);
+      const dlSlot = document.createElement('div');
+      dlSlot.className = 'torrent-dl-slot';
+      dlSlot.addEventListener('click', (e) => e.stopPropagation());
+      li.appendChild(dlSlot);
+      this._pickerDl.push(renderDownloadButton(dlSlot, {
+        movie: {
+          title: movie.title,
+          title_es: display.main,
+          imdb_code: movie.imdb_code || null,
+          medium_cover_image: movie.medium_cover_image,
+          year: movie.year
+        },
+        torrent,
+        client: this.downloads
+      }));
       this.ui.torrentList.appendChild(li);
     });
 
@@ -510,6 +1514,7 @@ class P2PStreamController {
   }
 
   async selectTorrent(movie, torrent) {
+    if (this.playOfflineIfDownloaded(torrent?.hash)) return;
     this.hideAllPanels();
     const display = this.displayTitle(movie);
     const wantsSpanish = this.wantsSpanishAudio(movie, torrent);
@@ -519,8 +1524,15 @@ class P2PStreamController {
       title: movie.title,
       title_es: movie.title_es ?? null,
       year: movie.year ?? null,
-      runtime: movie.runtime ?? null
+      runtime: movie.runtime ?? null,
+      cover: movie.medium_cover_image ?? null,
+      genres: movie.genres ?? (movie._genreHint ? [movie._genreHint] : []),
+      source: movie.source ?? null
     };
+    movie._quality = torrent.quality;
+    this._recMovie = movie;
+    this._activeTorrent = torrent;
+    rec.recordSignal(movie, 'play');
     const audioTrack = this.initialAudioTrack(torrent, wantsSpanish);
     this.selectedAudioTrack = audioTrack;
     this.playbackProfile = {
@@ -529,7 +1541,7 @@ class P2PStreamController {
       audioTrack
     };
     this.log(`Seleccionado: ${display.main} (${torrent.quality}, audio ${torrent.audio_channels}) — ${torrent.seeds} seeds.`);
-    if (!this._handlingRoute) this.navigate({ type: 'watch', hash: torrent.hash });
+    this.navigate({ type: 'watch', hash: String(torrent.hash).toLowerCase() });
 
     const magnetURI = makeMagnet(torrent.hash, `${movie.title} ${torrent.quality}`);
     await this.processMagnet(magnetURI, display.main);
@@ -551,7 +1563,8 @@ class P2PStreamController {
   getSubtitlePreference() {
     const sub = new URLSearchParams(window.location.search).get('sub');
     if (sub === 'off' || sub === 'es' || sub === 'en') return sub;
-    return null;
+    const st = getSettings().subs;
+    return st === 'off' || st === 'es' || st === 'en' ? st : null;
   }
 
   subtitleOffsetKey(hash) {
@@ -956,7 +1969,7 @@ class P2PStreamController {
   }
 
   async loadSubtitles(video, hash, { retry = 0 } = {}) {
-    if (this.activeHash !== hash || !video) return;
+    if (this.activeHash !== hash || !video || !video.isConnected) return;
 
     try {
       const res = await this.apiFetch(this.buildSubtitleQuery(hash));
@@ -978,7 +1991,7 @@ class P2PStreamController {
         return;
       }
 
-      if (this.activeHash !== hash) return;
+      if (this.activeHash !== hash || !video.isConnected) return;
 
       this.subtitleTracks = tracks;
       this.subtitleOffset = this.loadSubtitleOffset(hash);
@@ -1015,6 +2028,15 @@ class P2PStreamController {
     const el = document.createElement('span');
     el.textContent = text;
     return el.innerHTML;
+  }
+
+  escapeAttr(text) {
+    return String(text ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
   }
 
   async checkServer() {
@@ -1064,12 +2086,15 @@ class P2PStreamController {
   }
 
   cleanup() {
-    this.clearPeerWait();
-    this.destroyHls();
-    this.activePlayback?.player?.destroy();
-    this.activePlayback = null;
-    if (this._audioWatchInterval) clearInterval(this._audioWatchInterval);
-    if (this.telemetryInterval) clearInterval(this.telemetryInterval);
+    this.stopPlayback({ reason: 'unload', releaseTorrent: false });
+    this._backButtonHandle?.remove?.().catch?.(() => {});
+    this._backButtonHandle = null;
+  }
+
+  backendDownMessage() {
+    return isStandaloneApp()
+      ? 'El motor P2P no responde. Cierra y vuelve a abrir la app.'
+      : 'Backend desconectado. Ejecuta: npm run dev';
   }
 
   clearPeerWait() {
@@ -1136,7 +2161,9 @@ class P2PStreamController {
           throw new Error(
             preview?.includes('Unexpected end of stream')
               ? 'Servidor local desconectado.'
-              : 'Backend offline. Usa http://localhost:5173 con npm run dev'
+              : (isStandaloneApp()
+                ? this.backendDownMessage()
+                : 'Backend offline. Usa http://localhost:5173 con npm run dev')
           );
         }
 
@@ -1149,6 +2176,7 @@ class P2PStreamController {
       } catch (err) {
         lastError = err;
         if (attempt < retries && isWebBrowser()) {
+          markBackendUnhealthy();
           await waitForDevBackend(5000);
           continue;
         }
@@ -1166,7 +2194,16 @@ class P2PStreamController {
   async fetchBrowsePage(page, genre = null, latinoOnly = false) {
     const genreParam = genre ? `&genre=${encodeURIComponent(genre)}` : '';
     const latinoParam = latinoOnly ? '&latino=1' : '';
-    return this.fetchJson(`/api/browse?page=${page}${genreParam}${latinoParam}`);
+    const url = `/api/browse?page=${page}${genreParam}${latinoParam}`;
+    // "Para ti" y el catálogo piden las mismas páginas a la vez: se comparte la petición (60 s).
+    this._browseMemo ??= new Map();
+    const hit = this._browseMemo.get(url);
+    if (hit && Date.now() - hit.at < 60000) return hit.promise;
+    const promise = this.fetchJson(url);
+    this._browseMemo.set(url, { at: Date.now(), promise });
+    promise.catch(() => this._browseMemo.delete(url));
+    if (this._browseMemo.size > 40) this._browseMemo.delete(this._browseMemo.keys().next().value);
+    return promise;
   }
 
   async executeSearch({ fromRoute = false } = {}) {
@@ -1174,6 +2211,7 @@ class P2PStreamController {
     if (!query) return;
 
     if (!fromRoute) this.navigate({ type: 'search', query });
+    addSearch(query);
 
     this.catalogMode = 'search';
     this.setUIState(true, 'searching');
@@ -1251,16 +2289,49 @@ class P2PStreamController {
 
   async loadMoreBrowse() {
     if (this.catalogMode !== 'browse' && this.catalogMode !== 'genre' && this.catalogMode !== 'latino') return;
+    if (this._loadingMore) return;
+    this._loadingMore = true;
+    const mode = this.catalogMode;
     this.browsePage += 1;
     this.ui.loadMoreBtn.disabled = true;
+    this.ui.loadMoreBtn.textContent = 'Cargando más…';
     try {
       await this.loadBrowsePage(false);
+      this._autoLoadFails = 0;
     } catch (err) {
-      this.log(err.message, true);
       this.browsePage -= 1;
+      this._autoLoadFails = (this._autoLoadFails || 0) + 1;
+      if (this._autoLoadFails >= 2) {
+        this.ui.loadMoreBtn.classList.add('hidden');
+      }
+      this.log(err.message, true);
     } finally {
+      this._loadingMore = false;
       this.ui.loadMoreBtn.disabled = false;
+      this.ui.loadMoreBtn.textContent = 'Cargar más películas';
     }
+    // Si la página era corta y el final sigue a la vista, seguir cargando
+    if (mode === this.catalogMode) requestAnimationFrame(() => this.maybeAutoLoadMore());
+  }
+
+  /** Scroll infinito: carga la siguiente página al acercarse al final. */
+  initInfiniteScroll() {
+    const btn = this.ui.loadMoreBtn;
+    const root = document.querySelector('.app-main');
+    if (!btn || !('IntersectionObserver' in window)) return;
+    this._autoLoadObserver = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) this.maybeAutoLoadMore();
+    }, { root, rootMargin: '0px 0px 900px 0px' });
+    this._autoLoadObserver.observe(btn);
+  }
+
+  maybeAutoLoadMore() {
+    const btn = this.ui.loadMoreBtn;
+    if (!btn || btn.classList.contains('hidden') || this._loadingMore) return;
+    if (this.ui.resultsPanel.classList.contains('hidden') || this.ui.homeView?.classList.contains('hidden')) return;
+    const root = document.querySelector('.app-main');
+    const limit = (root?.getBoundingClientRect().bottom ?? window.innerHeight) + 900;
+    if (btn.getBoundingClientRect().top < limit) void this.loadMoreBrowse();
   }
 
   filterBrowseBatch(movies, latinoOnly) {
@@ -1282,16 +2353,18 @@ class P2PStreamController {
     if (!batch.length && reset) {
       throw new Error(
         latinoOnly
-          ? 'Sin releases latino/castellano. Busca una película concreta o reinicia con npm run dev.'
+          ? (isStandaloneApp()
+            ? 'Sin releases latino/castellano. Busca una película concreta.'
+            : 'Sin releases latino/castellano. Busca una película concreta o reinicia con npm run dev.')
           : 'Catálogo vacío o no disponible.'
       );
     }
 
     const browseLabel = this.catalogMode === 'genre'
-      ? `Género: ${this.activeGenreLabel}`
+      ? this.activeGenreLabel
       : this.catalogMode === 'latino'
-        ? 'Catálogo latino / castellano'
-        : 'Catálogo popular (ES + EN)';
+        ? 'Solo Español'
+        : 'Populares';
 
     const titleSuffix = latinoOnly
       ? ` · ${latinoCount} en español`
@@ -1304,7 +2377,7 @@ class P2PStreamController {
     } else {
       this.appendResults(batch);
       const shown = this.ui.resultsList.querySelectorAll('.video-card').length;
-      this.ui.resultsTitle.textContent = `${browseLabel} · ${shown} cargadas (pág. ${this.browsePage})${titleSuffix}`;
+      this.setResultsTitle(`${browseLabel} · ${shown} cargadas (pág. ${this.browsePage})${titleSuffix}`);
       this.ui.loadMoreBtn.classList.remove('hidden');
     }
 
@@ -1345,8 +2418,16 @@ class P2PStreamController {
     return { hash };
   }
 
-  async waitForTorrent(magnet) {
+  playbackCancelledError() {
+    const err = new Error('Reproducción cancelada');
+    err.cancelled = true;
+    return err;
+  }
+
+  async waitForTorrent(magnet, session = this._playbackSession) {
+    const cancelled = () => session !== this._playbackSession;
     const { hash, immediate } = await this.ensureTorrentOnServer(magnet);
+    if (cancelled()) throw this.playbackCancelledError();
     if (immediate?.fileName) {
       return { ...immediate, hash };
     }
@@ -1354,7 +2435,17 @@ class P2PStreamController {
     const deadline = Date.now() + 120000;
 
     while (Date.now() < deadline) {
-      const res = await this.apiFetch(`/api/torrent/${hash}`);
+      if (cancelled()) throw this.playbackCancelledError();
+      let res;
+      try {
+        res = await this.apiFetch(`/api/torrent/${hash}`, { timeoutMs: 20000 });
+      } catch {
+        // fallo transitorio del puente/servidor: reintentar hasta el deadline
+        if (cancelled()) throw this.playbackCancelledError();
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      if (cancelled()) throw this.playbackCancelledError();
 
       if (res.status === 202) {
         await new Promise((r) => setTimeout(r, 1000));
@@ -1368,11 +2459,12 @@ class P2PStreamController {
       }
 
       if (res.status >= 500) {
-        throw new Error('Backend desconectado. Ejecuta: npm run dev');
+        throw new Error(this.backendDownMessage());
       }
 
       if (res.ok) {
         const status = await res.json();
+        if (cancelled()) throw this.playbackCancelledError();
         if (status.ready && status.fileName) {
           return { ...status, hash };
         }
@@ -1452,6 +2544,9 @@ class P2PStreamController {
   }
 
   wantsSpanishAudio(movie, torrent) {
+    const lang = getSettings().lang;
+    if (lang === 'es') return true;
+    if (lang === 'en') return false;
     return movie?.source === 'latino'
       || torrent?.type === 'latino'
       || torrent?.audio_channels === 'dual'
@@ -1700,6 +2795,28 @@ class P2PStreamController {
     document.querySelectorAll('.audio-picker:not(.subtitle-picker)').forEach((el) => el.remove());
   }
 
+  /** Activa el sonido solo si el navegador lo permite; si no, se queda el botón "PULSA AQUÍ". */
+  tryAutoUnmute(video) {
+    if (!video || !video.muted || getSettings().sound === 'muted') return;
+    video.muted = false;
+    const p = video.play();
+    if (p?.catch) {
+      p.then(() => this.syncAudioUi(video)).catch(() => {
+        video.muted = true;
+        video.play().catch(() => {});
+        this.syncAudioUi(video);
+        // Primer toque en cualquier parte del reproductor = sonido.
+        const unlock = () => {
+          if (!video.isConnected) return;
+          video.muted = false;
+          video.play().catch(() => {});
+          this.syncAudioUi(video);
+        };
+        (video.closest('.player-wrap, .cvp, [class*="player"]') || video).addEventListener('pointerdown', unlock, { once: true });
+      });
+    }
+  }
+
   syncAudioUi(video) {
     const btn = this.ui.playerToolbar?.querySelector('.unmute-btn');
     if (!btn) return;
@@ -1803,7 +2920,7 @@ class P2PStreamController {
 
   refreshAudioProbeInBackground(hash, video, status) {
     this.loadAudioTracks(hash).then((probe) => {
-      if (!probe || this.activeHash !== hash) return;
+      if (!probe || this.activeHash !== hash || !video.isConnected) return;
       this.audioProbe = probe;
       const wantsSpanish = this.preferSpanish || this.playbackProfile?.preferSpanish;
       if (probe.recommended != null && !probe.fallback && wantsSpanish) {
@@ -1836,7 +2953,8 @@ class P2PStreamController {
     }
 
     void this.loadAudioTracks(hash).then((p) => {
-      if (p && this.activeHash === hash) {
+      if (this.activeHash !== hash || !video.isConnected) return;
+      if (p) {
         this.audioProbe = p;
         applyProbe(p);
       } else if (video.audioTracks?.length > 1) {
@@ -2063,14 +3181,23 @@ class P2PStreamController {
 
   async startPlayback(hash, titleDisplay, status = {}) {
     if (this.playbackBooting || this.playbackStarted) return false;
+    if (!hash || hash !== this.activeHash) return false;
+    const session = this._playbackSession;
+    const isStale = () => session !== this._playbackSession;
     this.playbackBooting = true;
 
     this.showWatchView();
     if (this.ui.watchTitle && titleDisplay) this.ui.watchTitle.textContent = titleDisplay;
 
     const mountPoint = this.ui.mountPoint;
+    if (this.activePlayback?.player) {
+      this.activePlayback.player.destroy();
+    } else {
+      // reintento tras bootTimeout: liberar el <video> anterior (seguía descargando)
+      this.teardownVideoElement(this.activePlayback?.video);
+    }
+    this.destroyHls();
     mountPoint.innerHTML = '';
-    this.activePlayback?.player?.destroy();
     this.removeAudioPicker();
     this._triedAudioTracks = new Set();
     this._subtitlesLoaded = false;
@@ -2127,7 +3254,7 @@ class P2PStreamController {
     this.loadSubtitles(video, hash).catch(() => {});
 
     const markPlaybackReady = () => {
-      if (video.readyState < 2) return;
+      if (isStale() || video.readyState < 2) return;
       player?.setBooting?.(false);
       player?.setWaiting?.(false);
       this.clearPlayerOverlay();
@@ -2135,7 +3262,18 @@ class P2PStreamController {
       this.playbackBooting = false;
       if (!this.playbackStarted) {
         this.playbackStarted = true;
+        this.tryAutoUnmute(video);
         this.syncAudioUi(video);
+        attachPlayerExtras(video, {
+          container: mountPoint.closest('.player-container') || mountPoint,
+          toolbarHost: this.ui.playerToolbar,
+          onLeave: () => this.leavePlayer({ reason: 'escape' })
+        });
+        trackVideoSession(video, {
+          title: this.activeMovie?.title_es || this.activeMovie?.title || titleDisplay,
+          cover: this.activeMovie?.medium_cover_image,
+          year: this.activeMovie?.year
+        });
         this.watchAudioOutput(video, hash, status);
         this._triedAudioTracks = new Set([this.playbackProfile?.audioTrack ?? initialTrack]);
         this.log(`Reproduciendo: ${titleDisplay} — pulsa "PULSA AQUÍ PARA ESCUCHAR"`);
@@ -2144,10 +3282,20 @@ class P2PStreamController {
         if (!this._subtitlesLoaded) {
           this.loadSubtitles(video, hash).catch(() => {});
         }
+        try {
+          window.dispatchEvent(new CustomEvent('ppm:playback-started', {
+            detail: { hash, title: titleDisplay, video, movie: this.activeMovie }
+          }));
+        } catch (err) {
+          console.warn('[Peñículas] ppm:playback-started listener error', err);
+        }
       }
     };
 
+    if (this._bootTimeout) clearTimeout(this._bootTimeout);
     const bootTimeout = setTimeout(() => {
+      if (this._bootTimeout === bootTimeout) this._bootTimeout = null;
+      if (isStale()) return;
       if (!this.playbackStarted) {
         player?.setBooting?.(false);
         this.playbackBooting = false;
@@ -2155,6 +3303,7 @@ class P2PStreamController {
         this.setPlayerOverlay('Esperando datos del torrent…\nSigue conectando peers', 'loading');
       }
     }, 45000);
+    this._bootTimeout = bootTimeout;
 
     video.addEventListener('canplay', () => {
       clearTimeout(bootTimeout);
@@ -2167,6 +3316,8 @@ class P2PStreamController {
 
     video.addEventListener('error', () => {
       clearTimeout(bootTimeout);
+      // Errores del <video> ya desmontado (al salir del reproductor) no deben hacer nada
+      if (isStale() || !video.isConnected) return;
       const resumeAt = video.currentTime || 0;
 
       if (this.playbackStarted && resumeAt > 30) {
@@ -2191,6 +3342,10 @@ class P2PStreamController {
     }
 
     const probe = await this.loadAudioTracks(hash);
+    if (isStale()) {
+      clearTimeout(bootTimeout);
+      return false;
+    }
     if (probe) {
       this.audioProbe = probe;
       if (probe.recommended != null && !probe.fallback) {
@@ -2272,13 +3427,24 @@ class P2PStreamController {
   async pollStatus(titleDisplay) {
     if (this.telemetryInterval) clearInterval(this.telemetryInterval);
     this._backendFailCount = 0;
+    this._pollInFlight = false;
+    const session = this._playbackSession;
+    const isStale = () => session !== this._playbackSession;
 
-    this.telemetryInterval = setInterval(async () => {
+    const interval = setInterval(async () => {
+      if (isStale()) {
+        clearInterval(interval);
+        return;
+      }
+      // Evita peticiones solapadas si el puente tarda más de 1 s en responder
+      if (this._pollInFlight || !this.activeHash) return;
+      this._pollInFlight = true;
       try {
         let res;
         try {
-          res = await this.apiFetch(`/api/torrent/${this.activeHash}`);
+          res = await this.apiFetch(`/api/torrent/${this.activeHash}`, { timeoutMs: 15000 });
         } catch {
+          if (isStale()) return;
           this._backendFailCount += 1;
           if (this._backendFailCount === 1 || this._backendFailCount % 8 === 0) {
             this.log('Servidor reiniciando — reintentando conexión...');
@@ -2289,6 +3455,7 @@ class P2PStreamController {
           return;
         }
 
+        if (isStale()) return;
         if (res.status >= 500) {
           this._backendFailCount += 1;
           if (this._backendFailCount <= 2 || this._backendFailCount % 8 === 0) {
@@ -2316,7 +3483,8 @@ class P2PStreamController {
           if (this._torrent404Count >= 20) {
             this.log('No se pudo recuperar el torrent. Vuelve a elegir la película.', true);
             this.setPlayerOverlay('Torrent perdido — elige la película otra vez', 'error');
-            clearInterval(this.telemetryInterval);
+            clearInterval(interval);
+            if (this.telemetryInterval === interval) this.telemetryInterval = null;
           }
           return;
         }
@@ -2326,6 +3494,7 @@ class P2PStreamController {
         if (!res.ok) return;
 
         const status = await res.json();
+        if (isStale()) return;
         this.updateMetrics(status);
         if (this.activePlayback?.status) {
           this.activePlayback.status = { ...this.activePlayback.status, ...status };
@@ -2417,8 +3586,12 @@ class P2PStreamController {
             this.activeMovie = this.deriveMovieFromTorrentName(status.name);
           }
           this.log(`Metadatos listos: ${status.fileName}. Iniciando reproductor...`);
-          const ok = await this.startPlayback(this.activeHash, titleDisplay, status);
-          if (!ok) this.playbackStarted = false;
+          // Sin await: startPlayback puede tardar (sondeo de audio) y bloquearía la telemetría
+          this.startPlayback(this.activeHash, titleDisplay, status).catch((err) => {
+            if (isStale()) return;
+            this.playbackBooting = false;
+            this.log(err?.message || 'No se pudo iniciar el reproductor.', true);
+          });
           }
         }
 
@@ -2441,14 +3614,33 @@ class P2PStreamController {
         }
 
         this.updateSaveButton(status);
-      } catch {
-        // ignore transient poll errors
+      } catch (err) {
+        // errores transitorios del sondeo: no romper el intervalo
+        console.debug('[Peñículas] poll', err?.message);
+      } finally {
+        if (!isStale()) this._pollInFlight = false;
       }
     }, 1000);
+    this.telemetryInterval = interval;
   }
 
   async processMagnet(magnetURI, titleDisplay = 'Manual Payload', { fromRoute = false } = {}) {
     if (!magnetURI) return;
+
+    const hash = this.parseInfoHash(magnetURI);
+    if (!hash) {
+      this.log('Enlace magnet inválido', true);
+      return;
+    }
+
+    // Detener cualquier reproducción previa (si no, startPlayback() salía antes por los flags)
+    const previousHash = this.activeHash || this._pendingHash;
+    if (this.hasActivePlayback()) {
+      this.stopPlayback({ reason: 'replace', releaseTorrent: previousHash !== hash });
+    }
+    const session = ++this._playbackSession;
+    const isStale = () => session !== this._playbackSession;
+    this._pendingHash = hash;
 
     this.showWatchView();
     if (this.ui.watchTitle) this.ui.watchTitle.textContent = titleDisplay;
@@ -2456,14 +3648,13 @@ class P2PStreamController {
     this.setPlayerOverlay(isStandaloneApp() ? 'Preparando descarga…' : 'Conectando al swarm P2P...', 'loading');
     this.setUIState(true);
     this.clearPeerWait();
-    if (this.telemetryInterval) clearInterval(this.telemetryInterval);
-
-    const hash = this.parseInfoHash(magnetURI);
-    if (hash && !fromRoute) this.navigate({ type: 'watch', hash }, { replace: true });
-
-    if (this.activeHash && this.activeHash !== hash) {
-      await this.apiFetch(`/api/torrent/${this.activeHash}`, { method: 'DELETE' }).catch(() => {});
+    if (this.telemetryInterval) {
+      clearInterval(this.telemetryInterval);
+      this.telemetryInterval = null;
     }
+
+    // Push (no replace): así "Volver" regresa a la vista anterior y no fuera de la app
+    if (!fromRoute) this.navigate({ type: 'watch', hash });
 
     this.activeMagnet = magnetURI;
     this._torrent404Count = 0;
@@ -2476,9 +3667,15 @@ class P2PStreamController {
     this.activeHash = null;
 
     try {
+      // Si se acaba de liberar un torrent (DELETE), esperar a que termine antes de volver a añadir
+      if (this._releasePromise) await this._releasePromise;
+      if (isStale()) return;
       await ensureMobileBackend();
-      const status = await this.waitForTorrent(magnetURI);
+      if (isStale()) return;
+      const status = await this.waitForTorrent(magnetURI, session);
+      if (isStale()) return;
       this.activeHash = status.hash;
+      this._pendingHash = status.hash;
       if (!this.activeMovie) {
         this.activeMovie = this.deriveMovieFromTorrentName(status.name);
       }
@@ -2487,32 +3684,64 @@ class P2PStreamController {
 
       if (status.ready && status.fileName && (status.canStream || this.canStartStream(status))) {
         await this.startPlayback(this.activeHash, titleDisplay, status);
+        if (isStale()) return;
       }
 
+      this.clearPeerWait();
       this.peerWaitTimeout = setTimeout(async () => {
-        const res = await this.apiFetch(`/api/torrent/${this.activeHash}`);
-        if (!res.ok) return;
-        const current = await res.json();
-        if (current.peers === 0 && current.progress < 0.01 && (current.downloadSpeed ?? 0) < 2048 && !this.playbackStarted) {
-          this.log('Sin fuentes aún. Prueba Populares (YTS) en MP4.', true);
+        this.peerWaitTimeout = null;
+        if (isStale() || !this.activeHash) return;
+        try {
+          const res = await this.apiFetch(`/api/torrent/${this.activeHash}`, { timeoutMs: 15000 });
+          if (isStale() || !res.ok) return;
+          const current = await res.json();
+          if (isStale()) return;
+          if (current.peers === 0 && current.progress < 0.01 && (current.downloadSpeed ?? 0) < 2048 && !this.playbackStarted) {
+            this.log('Sin fuentes aún. Prueba Populares (YTS) en MP4.', true);
+          }
+        } catch {
+          // ignore
         }
       }, 45000);
     } catch (err) {
+      if (err?.cancelled || isStale()) return;
       this.log(err.message, true);
+      this.setPlayerOverlay(`${err.message}\nPulsa «Volver» para elegir otra película.`, 'error');
       this.setUIState(false);
     }
   }
 
+  setResultsTitle(text) {
+    const [head, ...rest] = String(text).split(' · ');
+    const sub = rest.length ? `<small>${this.escapeHtml(rest.join(' · '))}</small>` : '';
+    this.ui.resultsTitle.innerHTML = `${this.escapeHtml(head)}${sub}`;
+  }
+
+  showSkeleton() {
+    const list = this.ui.resultsList;
+    if (!list || list.querySelector('.video-card')) return;
+    if (!this.hasActivePlayback()) this.showHomeView();
+    this.ui.homeEmpty?.classList.add('hidden');
+    this.ui.resultsPanel.classList.remove('hidden');
+    this.ui.loadMoreBtn.classList.add('hidden');
+    this.ui.resultsTitle.textContent = 'Cargando…';
+    list.innerHTML = Array.from({ length: 12 }, () =>
+      '<li class="skeleton" aria-hidden="true"><div class="video-card-thumb"></div><div class="sk-line"></div><div class="sk-line"></div></li>'
+    ).join('');
+  }
+
   setUIState(isProcessing, mode = 'streaming') {
+    if (isProcessing && mode === 'searching') this.showSkeleton();
+    if (!isProcessing) this.ui.resultsList?.querySelectorAll('.skeleton').forEach((n) => n.remove());
     // Nunca bloquear navegación lateral (Populares / Latino / géneros)
     this.ui.searchBtn && (this.ui.searchBtn.disabled = isProcessing && mode === 'searching');
     this.ui.streamBtn && (this.ui.streamBtn.disabled = isProcessing && mode === 'streaming');
   }
 
-  updateMetrics(status) {
-    this.ui.peers.textContent = status.peers ?? 0;
-    this.ui.dl.textContent = this.formatBytes(status.downloadSpeed ?? 0) + '/s';
-    this.ui.ul.textContent = this.formatBytes(status.uploadSpeed ?? 0) + '/s';
+  updateMetrics(status = {}) {
+    if (this.ui.peers) this.ui.peers.textContent = status.peers ?? 0;
+    if (this.ui.dl) this.ui.dl.textContent = this.formatBytes(status.downloadSpeed ?? 0) + '/s';
+    if (this.ui.ul) this.ui.ul.textContent = this.formatBytes(status.uploadSpeed ?? 0) + '/s';
     if (this.ui.dlProgress) {
       const pct = Math.round((status.progress ?? 0) * 100);
       this.ui.dlProgress.textContent = `${pct}%`;
@@ -2520,10 +3749,10 @@ class P2PStreamController {
   }
 
   formatBytes(bytes) {
-    if (bytes === 0) return '0 B';
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
     const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(sizes.length - 1, Math.max(0, Math.floor(Math.log(bytes) / Math.log(k))));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   }
 }

@@ -6,6 +6,7 @@ const path = require('node:path');
 const http = require('node:http');
 const bootLog = path.join(process.env.DATADIR || '.', 'boot.log');
 let fallbackStarted = false;
+let serverReady = false;
 let channel = null;
 
 function log(msg) {
@@ -149,6 +150,7 @@ setTimeout(() => {
       attempts += 1;
       verifyHttpHealth((err) => {
         if (!err) {
+          serverReady = true;
           log(`Servidor P2P listo en puerto ${process.env.PORT}`);
           return;
         }
@@ -168,7 +170,9 @@ setTimeout(() => {
 process.on('uncaughtException', (err) => {
   if (String(err?.message || err).includes('EADDRINUSE')) return;
   log(`uncaughtException: ${err?.stack || err?.message || err}`);
-  startFallbackServer(err);
+  // Una vez el servidor real responde, un error suelto (p. ej. de un peer) no debe
+  // sustituirlo por el fallback: solo se registra.
+  if (!serverReady) startFallbackServer(err);
 });
 
 process.on('unhandledRejection', (err) => {

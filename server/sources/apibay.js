@@ -5,6 +5,7 @@ import {
   latinoRelevanceScore,
   resolveLatinoTitle
 } from '../catalog-es.js';
+import { fetchWithRetry } from '../http-util.js';
 
 const APIBAY_HOSTS = ['https://apibay.org'];
 
@@ -56,6 +57,10 @@ function extractYear(name) {
   return match ? Number.parseInt(match[0], 10) : null;
 }
 
+export function isSeriesName(name) {
+  return /\bS\d{1,2}\s?E\d{1,3}\b|\b\d{1,2}x\d{2}\b|\bS\d{2}\b(?!\w)|\b(temporada|season|serie completa|complete series|episodio|episode|cap[ií]tulo)\b/i.test(name);
+}
+
 function isLatinoRelease(name) {
   return /\b(latino|castellano|español|espanol|doblado|dual.?audio|spanish|micro.?hd|hdr.?cast)\b/i.test(name);
 }
@@ -66,6 +71,9 @@ function normalizeApibayItem(item) {
 
   const seeds = Number.parseInt(item.seeders, 10) || 0;
   if (seeds < 3) return null;
+  // Solo películas: fuera series/episodios (categorías TV de apibay y nombres SxxEyy / temporada).
+  if (['205', '208'].includes(String(item.category))) return null;
+  if (isSeriesName(rawName)) return null;
 
   const hash = (item.info_hash || '').toLowerCase();
   if (!hash) return null;
@@ -83,6 +91,8 @@ function normalizeApibayItem(item) {
     title_english: null,
     year,
     rating: 0,
+    genres: [],
+    imdb_code: null,
     medium_cover_image: null,
     source: 'latino',
     language: latino ? 'es' : 'multi',
@@ -103,11 +113,15 @@ async function fetchApibayQuery(query) {
   for (const host of APIBAY_HOSTS) {
     try {
       const url = `${host}/q.php?q=${encodeURIComponent(query)}&cat=200`;
-      const res = await fetch(url, {
-        headers: { 'User-Agent': 'peniculas-pro-max/1.0', Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000)
-      });
-      if (!res.ok) continue;
+      const res = await fetchWithRetry(
+        url,
+        { headers: { 'User-Agent': 'peniculas-pro-max/1.0', Accept: 'application/json' } },
+        { timeout: 10000, retries: 1, backoff: 500, label: 'apibay' }
+      );
+      if (!res.ok) {
+        res.body?.cancel?.().catch(() => {});
+        continue;
+      }
 
       const text = await res.text();
       let data;
@@ -252,6 +266,12 @@ export async function browseApibayLatino(page = 1, genre = null, latinoOnly = fa
     const fallback = await fetchApibayBatch(['latino 1080p', 'castellano 1080p', 'pelicula latino']);
     grouped = groupLatinoMovies(fallback);
   }
+
+  // Mismo formato que YTS ("Action", "Sci-Fi") para que el front pueda comparar géneros.
+  const genreTag = genre && GENRE_LATINO[genre]
+    ? [genre.replace(/(^|-)([a-z])/g, (_, sep, c) => sep + c.toUpperCase())]
+    : null;
+  if (genreTag) grouped = grouped.map((m) => ({ ...m, genres: m.genres?.length ? m.genres : genreTag }));
 
   return grouped.sort((a, b) => b.torrents[0].seeds - a.torrents[0].seeds);
 }

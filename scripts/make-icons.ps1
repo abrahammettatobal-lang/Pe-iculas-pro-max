@@ -1,21 +1,42 @@
-# Genera iconos Android, splash screens y favicon desde el logo.
+# Genera iconos Android, splash screens e icono web desde public/logo.svg.
+# Rasteriza el SVG con Microsoft Edge en modo headless (viene con Windows 11).
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
 $root = Split-Path $PSScriptRoot -Parent
-$logoPath = Join-Path $root "Gemini_Generated_Image_hg5t9thg5t9thg5t.png"
+$svgPath = Join-Path $root "public\logo.svg"
 $resDir = Join-Path $root "android\app\src\main\res"
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+if (-not (Test-Path $edge)) { $edge = "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe" }
+if (-not (Test-Path $svgPath)) { Write-Error "No se encontró el logo: $svgPath" }
+if (-not (Test-Path $edge)) { Write-Error "Se necesita Microsoft Edge para rasterizar el SVG." }
 
-if (-not (Test-Path $logoPath)) { Write-Error "No se encontró el logo: $logoPath" }
+# Paleta del logo
+$charcoal = [System.Drawing.Color]::FromArgb(255, 20, 20, 21)   # #141415 (fondo de la app)
+$white    = [System.Drawing.Color]::White
 
-$logo = [System.Drawing.Image]::FromFile($logoPath)
+# ---- 1. Rasterizar el SVG a un PNG maestro transparente de 1024 px ----
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ppm-icons-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $tmp | Out-Null
+$svgUri = ([System.Uri]$svgPath).AbsoluteUri
+$html = "<html><body style='margin:0;background:transparent'><img src='$svgUri' style='width:1024px;height:1024px;display:block'></body></html>"
+$htmlPath = Join-Path $tmp "logo.html"
+Set-Content -Path $htmlPath -Value $html -Encoding utf8
+$masterPath = Join-Path $tmp "master.png"
+$args = @("--headless=new", "--disable-gpu", "--hide-scrollbars", "--user-data-dir=$tmp\profile",
+          "--default-background-color=00000000", "--window-size=1024,1024",
+          "--screenshot=$masterPath", ([System.Uri]$htmlPath).AbsoluteUri)
+Start-Process -FilePath $edge -ArgumentList $args -Wait -NoNewWindow | Out-Null
+if (-not (Test-Path $masterPath)) { Write-Error "Edge no generó el PNG maestro." }
+$logo = [System.Drawing.Image]::FromFile($masterPath)
 
 function New-Canvas([int]$w, [int]$h) {
-    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.Clear([System.Drawing.Color]::Transparent)
     return @($bmp, $g)
 }
 
@@ -25,48 +46,49 @@ function Save-Png($bmp, [string]$path) {
     $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
 }
 
-# Icono circular (recorta el logo en círculo, con transparencia en las esquinas)
-function Make-CircleIcon([int]$size, [string]$path) {
-    $bmp, $g = New-Canvas $size $size
-    $clip = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $clip.AddEllipse(0, 0, $size, $size)
-    $g.SetClip($clip)
-    $g.DrawImage($logo, 0, 0, $size, $size)
-    $g.Dispose()
-    Save-Png $bmp $path
-    $bmp.Dispose()
+function Get-RoundRect([float]$x, [float]$y, [float]$s, [float]$r) {
+    $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $d = $r * 2
+    $p.AddArc($x, $y, $d, $d, 180, 90)
+    $p.AddArc($x + $s - $d, $y, $d, $d, 270, 90)
+    $p.AddArc($x + $s - $d, $y + $s - $d, $d, $d, 0, 90)
+    $p.AddArc($x, $y + $s - $d, $d, $d, 90, 90)
+    $p.CloseFigure()
+    return $p
 }
 
-# Foreground adaptativo: logo circular centrado (~62%) sobre lienzo transparente
+# Placa blanca (cuadrada redondeada o círculo) con el logo centrado
+function Make-Tile([int]$size, [string]$path, [bool]$round) {
+    $bmp, $g = New-Canvas $size $size
+    $brush = New-Object System.Drawing.SolidBrush($white)
+    if ($round) { $g.FillEllipse($brush, 0, 0, $size, $size) }
+    else { $g.FillPath($brush, (Get-RoundRect 0 0 $size ($size * 0.22))) }
+    $inner = [int]($size * ($(if ($round) { 0.78 } else { 0.86 })))
+    $off = [int](($size - $inner) / 2)
+    $g.DrawImage($logo, $off, $off, $inner, $inner)
+    $g.Dispose(); Save-Png $bmp $path; $bmp.Dispose()
+}
+
+# Foreground adaptativo: logo dentro de la zona segura (66%) sobre transparente
 function Make-Foreground([int]$size, [string]$path) {
     $bmp, $g = New-Canvas $size $size
-    $inner = [int]($size * 0.62)
+    $inner = [int]($size * 0.70)
     $off = [int](($size - $inner) / 2)
-    $clip = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $clip.AddEllipse($off, $off, $inner, $inner)
-    $g.SetClip($clip)
     $g.DrawImage($logo, $off, $off, $inner, $inner)
-    $g.Dispose()
-    Save-Png $bmp $path
-    $bmp.Dispose()
+    $g.Dispose(); Save-Png $bmp $path; $bmp.Dispose()
 }
 
-# Splash: fondo oscuro con logo centrado
+# Splash: fondo carbón con la placa blanca del logo al centro
 function Make-Splash([int]$w, [int]$h, [string]$path) {
     $bmp, $g = New-Canvas $w $h
-    $bg = [System.Drawing.Color]::FromArgb(255, 13, 15, 20)
-    $g.Clear($bg)
-    $min = [Math]::Min($w, $h)
-    $logoSize = [int]($min * 0.5)
-    $x = [int](($w - $logoSize) / 2)
-    $y = [int](($h - $logoSize) / 2)
-    $clip = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $clip.AddEllipse($x, $y, $logoSize, $logoSize)
-    $g.SetClip($clip)
-    $g.DrawImage($logo, $x, $y, $logoSize, $logoSize)
-    $g.Dispose()
-    Save-Png $bmp $path
-    $bmp.Dispose()
+    $g.Clear($charcoal)
+    $tile = [int]([Math]::Min($w, $h) * 0.34)
+    $x = [int](($w - $tile) / 2); $y = [int](($h - $tile) / 2)
+    $brush = New-Object System.Drawing.SolidBrush($white)
+    $g.FillPath($brush, (Get-RoundRect $x $y $tile ($tile * 0.22)))
+    $inner = [int]($tile * 0.86)
+    $g.DrawImage($logo, $x + [int](($tile - $inner) / 2), $y + [int](($tile - $inner) / 2), $inner, $inner)
+    $g.Dispose(); Save-Png $bmp $path; $bmp.Dispose()
 }
 
 # ---- Launcher icons ----
@@ -75,8 +97,8 @@ $fgSizes  = @{ "mdpi" = 108; "hdpi" = 162; "xhdpi" = 216; "xxhdpi" = 324; "xxxhd
 
 foreach ($d in $densities.Keys) {
     $s = $densities[$d]
-    Make-CircleIcon $s (Join-Path $resDir "mipmap-$d\ic_launcher.png")
-    Make-CircleIcon $s (Join-Path $resDir "mipmap-$d\ic_launcher_round.png")
+    Make-Tile $s (Join-Path $resDir "mipmap-$d\ic_launcher.png") $false
+    Make-Tile $s (Join-Path $resDir "mipmap-$d\ic_launcher_round.png") $true
     Make-Foreground $fgSizes[$d] (Join-Path $resDir "mipmap-$d\ic_launcher_foreground.png")
     Write-Host "mipmap-$d listo ($s px)"
 }
@@ -91,9 +113,10 @@ foreach ($f in $splashFiles) {
     Write-Host "splash $($f.Directory.Name) listo (${w}x${h})"
 }
 
-# ---- Favicon / icono web ----
-Make-CircleIcon 512 (Join-Path $root "public\icon.png")
+# ---- Icono web ----
+Make-Tile 512 (Join-Path $root "public\icon.png") $false
 Write-Host "public\icon.png listo (512 px)"
 
 $logo.Dispose()
+Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Write-Host "Iconos generados correctamente."

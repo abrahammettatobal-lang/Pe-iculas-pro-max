@@ -1,0 +1,130 @@
+name: Compilar apps
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: 22
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            targets: --win portable nsis
+            artifact: PeniculasProMax-windows
+            files: release/desktop-build/*.exe
+          - name: Linux
+            os: ubuntu-latest
+            targets: --linux AppImage deb
+            artifact: PeniculasProMax-linux
+            files: |
+              release/desktop-build/*.AppImage
+              release/desktop-build/*.deb
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # Incluye la descarga del ffmpeg de cada sistema (ffmpeg-static).
+      - run: npm ci
+
+      # electron-builder solo avisa si falta; sin ffmpeg la app no convierte audio.
+      - name: Comprobar ffmpeg
+        run: test -s "$(node -p "require('ffmpeg-static')")"
+
+      # Opcional: sin el secreto se compila igual, pero sin OpenSubtitles.
+      - name: Configurar OpenSubtitles
+        env:
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+        run: printf 'OPENSUBTITLES_API_KEY=%s\n' "$OPENSUBTITLES_API_KEY" > .env
+
+      - run: npm run build
+      - run: npm run build:desktop-server
+
+      - name: Empaquetar
+        run: npx electron-builder ${{ matrix.targets }} --x64 --publish never
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - run: npm ci
+
+      - name: Configurar OpenSubtitles
+        env:
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+        run: printf 'OPENSUBTITLES_API_KEY=%s\n' "$OPENSUBTITLES_API_KEY" > .env
+
+      # Opcional: sin este secreto cada compilación se firma con una clave nueva
+      # y Android obliga a desinstalar la versión anterior antes de instalarla.
+      - name: Restaurar clave de firma debug
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            mkdir -p ~/.android
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > ~/.android/debug.keystore
+          else
+            echo "::notice::Sin ANDROID_DEBUG_KEYSTORE_BASE64: el APK se firma con una clave temporal."
+          fi
+
+      - name: Compilar web y sincronizar con Android
+        run: npm run cap:sync
+
+      - name: Compilar APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Preparar APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk PeniculasProMax.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PeniculasProMax-android
+          path: PeniculasProMax.apk
+          if-no-files-found: error

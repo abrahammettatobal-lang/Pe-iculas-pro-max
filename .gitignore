@@ -38,3 +38,8 @@ android/build/
 android/local.properties
 *.apk
 *.aab
+
+electron/server.cjs
+
+# Binarios compilados
+/release/

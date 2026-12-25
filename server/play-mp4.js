@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveFfmpegPath } from './ffmpeg-path.js';
 import { resolveAudioTrack, waitForDownload } from './transcode.js';
+import { parseRange, pipeToResponse } from './http-util.js';
 
 const jobs = new Map();
 
@@ -184,38 +185,40 @@ export async function ensurePlayMp4(file, hash, { audioTrack = 0, preferSpanish 
   return waitForPlayFile(outFile, 90000, job);
 }
 
-export function servePlayFile(req, res, filePath) {
+export function servePlayFile(req, res, filePath, { onDone } = {}) {
   let stat;
   try {
     stat = statSync(filePath);
   } catch {
-    res.status(404).end();
+    res.status(404).json({ error: 'Archivo no disponible' });
+    onDone?.();
     return;
   }
 
   const fileSize = stat.size;
-  const range = req.headers.range;
+  const range = parseRange(req.headers.range, fileSize);
+
+  if (range === 'invalid') {
+    res.status(416).set({ 'Content-Range': `bytes */${fileSize}` }).end();
+    onDone?.();
+    return;
+  }
 
   if (range) {
-    const [startStr, endStr] = range.replace(/bytes=/, '').split('-');
-    const start = Number.parseInt(startStr, 10);
-    let end = endStr ? Number.parseInt(endStr, 10) : fileSize - 1;
-    end = Math.min(end, fileSize - 1);
-
-    if (start >= fileSize) {
-      res.status(416).set({ 'Content-Range': `bytes */${fileSize}` }).end();
-      return;
-    }
-
-    const chunk = end - start + 1;
+    const { start, end } = range;
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
       'Accept-Ranges': 'bytes',
-      'Content-Length': chunk,
+      'Content-Length': end - start + 1,
       'Content-Type': 'video/mp4',
       'Cache-Control': 'no-store'
     });
-    createReadStream(filePath, { start, end }).pipe(res);
+    if (req.method === 'HEAD') {
+      res.end();
+      onDone?.();
+      return;
+    }
+    pipeToResponse(createReadStream(filePath, { start, end }), res, { label: 'play', onDone });
     return;
   }
 
@@ -225,5 +228,10 @@ export function servePlayFile(req, res, filePath) {
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store'
   });
-  createReadStream(filePath).pipe(res);
+  if (req.method === 'HEAD') {
+    res.end();
+    onDone?.();
+    return;
+  }
+  pipeToResponse(createReadStream(filePath), res, { label: 'play', onDone });
 }

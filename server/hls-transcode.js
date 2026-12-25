@@ -2,20 +2,29 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { resolveFfmpegPath } from './ffmpeg-path.js';
 import { waitForDownload } from './transcode.js';
 
 const jobs = new Map();
 
 function hlsDir(hash) {
-  return join(tmpdir(), 'ppm-hls', hash.toLowerCase());
+  const h = String(hash || '').toLowerCase();
+  if (!/^[a-f0-9]{40}$|^[a-z2-7]{32}$/.test(h)) throw new Error('Hash inválido');
+  return join(tmpdir(), 'ppm-hls', h);
 }
 
 export function getHlsPath(hash, file) {
-  const safe = file.replace(/[^a-zA-Z0-9._-]/g, '');
-  const full = join(hlsDir(hash), safe);
-  if (!full.startsWith(hlsDir(hash))) return null;
+  let dir;
+  try {
+    dir = hlsDir(hash);
+  } catch {
+    return null;
+  }
+  const safe = String(file || '').replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!safe || safe.startsWith('.')) return null;
+  const full = join(dir, safe);
+  if (!full.startsWith(dir + sep)) return null;
   return full;
 }
 

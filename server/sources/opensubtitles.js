@@ -1,3 +1,5 @@
+import { fetchWithRetry } from '../http-util.js';
+
 const API_BASE = 'https://api.opensubtitles.com/api/v1';
 
 function getApiKey() {
@@ -57,11 +59,11 @@ async function extractSrtFromDownload(buffer) {
 }
 
 async function osFetch(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: { ...osHeaders(), ...options.headers },
-    signal: AbortSignal.timeout(20000)
-  });
+  const res = await fetchWithRetry(
+    `${API_BASE}${path}`,
+    { ...options, headers: { ...osHeaders(), ...options.headers } },
+    { timeout: 15000, retries: 1, backoff: 600, label: 'opensubtitles' }
+  );
 
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -139,10 +141,11 @@ async function downloadSubtitleContent(fileId) {
   const link = data?.link;
   if (!link) throw new Error('OpenSubtitles sin enlace de descarga');
 
-  const res = await fetch(link, {
-    headers: { 'User-Agent': getUserAgent() },
-    signal: AbortSignal.timeout(20000)
-  });
+  const res = await fetchWithRetry(
+    link,
+    { headers: { 'User-Agent': getUserAgent() } },
+    { timeout: 20000, retries: 2, backoff: 500, label: 'opensubtitles:file' }
+  );
   if (!res.ok) throw new Error(`Descarga subs falló (${res.status})`);
 
   const buf = Buffer.from(await res.arrayBuffer());

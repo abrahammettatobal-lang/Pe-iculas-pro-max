@@ -293,7 +293,17 @@ export class CustomVideoPlayer {
     if (this._raf) cancelAnimationFrame(this._raf);
     if (this._hideTimer) clearTimeout(this._hideTimer);
     if (this._onDocClick) document.removeEventListener('click', this._onDocClick);
-    if (this._onFsChange) document.removeEventListener('fullscreenchange', this._onFsChange);
+    if (this._onFsChange) {
+      document.removeEventListener('fullscreenchange', this._onFsChange);
+      document.removeEventListener('webkitfullscreenchange', this._onFsChange);
+    }
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl && (fsEl === this.root || this.root.contains(fsEl))) {
+      try {
+        const p = (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+        p?.catch?.(() => {});
+      } catch { /* ignore */ }
+    }
     this.video.pause();
     this.video.removeAttribute('src');
     this.video.load();

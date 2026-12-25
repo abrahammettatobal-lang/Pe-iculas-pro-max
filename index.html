@@ -2,12 +2,12 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link rel="icon" href="/icon.png" type="image/png">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#141415">
+    <meta name="color-scheme" content="dark">
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/icon.png">
     <title>Peñículas Pro Max</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/styles/app.css">
 </head>
 <body>
@@ -17,46 +17,60 @@
         <!-- ============ Header ============ -->
         <header class="app-header">
             <div class="header-start">
-                <button id="menu-btn" class="icon-btn" type="button" aria-label="Menú">
-                    <svg viewBox="0 0 24 24"><path d="M3 6h18v2H3V6zm0 5h18v2H3v-2zm0 5h18v2H3v-2z"/></svg>
+                <button id="menu-btn" class="icon-btn menu-btn" type="button" aria-label="Mostrar u ocultar menú">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
                 </button>
-                <a class="brand" href="/">
-                    <img src="/icon.png" alt="Peñículas Pro Max">
-                    <span>Peñículas <span class="brand-pro">Pro Max</span></span>
+                <a class="brand" href="/" aria-label="Peñículas Pro Max, inicio">
+                    <span class="brand-tile"><img src="/logo.svg" alt="" width="40" height="40"></span>
+                    <span class="brand-word">Peñículas<span class="brand-pro">Pro Max</span></span>
                 </a>
             </div>
 
             <div class="search-form" role="search">
-                <input type="text" id="search-input" placeholder="Buscar película (español o inglés)..." autocomplete="off">
+                <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+                <input type="search" id="search-input" placeholder="Buscar película…" aria-label="Buscar película en español o inglés" autocomplete="off" enterkeyhint="search">
                 <button id="search-btn" class="search-submit" type="button" aria-label="Buscar">
-                    <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.49 4.49 0 0 1 9.5 14z"/></svg>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
                 </button>
             </div>
 
             <div class="header-actions">
-                <button id="server-settings-btn" class="icon-btn hidden" type="button" aria-label="Servidor" title="Configurar servidor">
-                    <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94 0-.31-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96a7.02 7.02 0 0 0-1.63-.94l-.36-2.54A.484.484 0 0 0 14.06 2h-3.12c-.24 0-.44.17-.48.41l-.36 2.54c-.59.24-1.13.57-1.63.94l-2.39-.96a.488.488 0 0 0-.59.22L2.67 8.04a.49.49 0 0 0 .12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.3.59.22l2.39-.96c.5.38 1.04.71 1.63.94l.36 2.54c.05.24.24.41.48.41h3.12c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.57 1.63-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.5A3.5 3.5 0 1 1 15.5 12 3.5 3.5 0 0 1 12 15.5z"/></svg>
+                <button id="server-settings-btn" class="icon-btn hidden" type="button" aria-label="Configurar servidor" title="Configurar servidor">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="16" height="6.5" rx="1.5"/><path d="M8 7.25h.01M8 16.75h.01"/></svg>
+                </button>
+                <button id="settings-btn" class="icon-btn" type="button" aria-label="Ajustes" title="Ajustes">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
                 </button>
                 <button id="magnet-toggle" class="icon-btn" type="button" aria-label="Reproducir enlace magnet" title="Reproducir enlace magnet">
-                    <svg viewBox="0 0 24 24"><path d="M17 3h4v6h-4V7h-2v7a5 5 0 0 1-10 0V7H3V3h4v4h2v7a3 3 0 0 0 6 0V7h2V3zM3 3v4h4V3H3zm14 0v4h4V3h-4z"/></svg>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v8a6 6 0 0 0 12 0V4"/><path d="M6 8h4M14 8h4"/><path d="M10 4v8a2 2 0 0 0 4 0V4"/></svg>
                 </button>
             </div>
         </header>
 
         <div class="app-body">
 
-            <!-- ============ Sidebar ============ -->
-            <aside class="app-sidebar" id="app-sidebar">
+            <!-- ============ Navegación: rail lateral (escritorio) / fila de chips (móvil) ============ -->
+            <aside class="app-sidebar" id="app-sidebar" aria-label="Catálogo">
                 <button id="browse-btn" class="side-item" type="button">
-                    <svg viewBox="0 0 24 24"><path d="M13.5 0.67s0.74 2.65 0.74 4.8c0 2.06-1.35 3.73-3.41 3.73-2.07 0-3.63-1.67-3.63-3.73l0.03-0.36C5.21 7.51 4 10.62 4 14c0 4.42 3.58 8 8 8s8-3.58 8-8C20 8.61 17.41 3.8 13.5 0.67zM11.71 19c-1.78 0-3.22-1.4-3.22-3.14 0-1.62 1.05-2.76 2.81-3.12 1.77-0.36 3.6-1.21 4.62-2.58 0.39 1.29 0.59 2.65 0.59 4.04 0 2.65-2.15 4.8-4.8 4.8z"/></svg>
-                    Populares
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c.5 3-2 4.5-2 7.5a2 2 0 0 0 4 0c0-.8-.2-1.5-.5-2.2C16 10 18 12.5 18 15a6 6 0 0 1-12 0c0-5 4.5-7 6-12Z"/></svg>
+                    <span>Populares</span>
                 </button>
                 <button id="latino-btn" class="side-item" type="button">
-                    <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/></svg>
-                    Solo Español
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6.5h8.5M9.25 4v2.5M7 6.5c.6 3.2 3 6 6.5 7.5M12 6.5c-.8 3.6-3.5 6.6-7 8"/><path d="m13 20 3.5-8 3.5 8M14.2 17.3h4.6"/></svg>
+                    <span>Solo Español</span>
                 </button>
-
-                <div class="side-divider"></div>
+                <button id="library-btn" class="side-item side-item--section" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10Z"/></svg>
+                    <span>Mi lista</span>
+                </button>
+                <button id="history-btn" class="side-item" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.6-5.9M4 4v5h5M12 8v4.5l3 2"/></svg>
+                    <span>Historial</span>
+                </button>
+                <button id="downloads-btn" class="side-item" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/></svg>
+                    <span>Descargas</span>
+                </button>
 
                 <nav id="genre-bar" aria-label="Géneros">
                     <span class="side-title">Géneros</span>
@@ -67,75 +81,236 @@
             <main class="app-main">
 
                 <div id="magnet-panel" class="magnet-panel hidden">
-                    <input type="text" id="magnet-input" placeholder="Pega un enlace magnet aquí..." autocomplete="off">
-                    <button id="stream-btn" class="btn-primary" type="button">Reproducir</button>
+                    <label class="magnet-label" for="magnet-input">Enlace magnet</label>
+                    <div class="magnet-row">
+                        <input type="text" id="magnet-input" placeholder="magnet:?xt=urn:btih:…" autocomplete="off" spellcheck="false">
+                        <button id="stream-btn" class="btn-primary" type="button">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5Z"/></svg>
+                            Reproducir
+                        </button>
+                    </div>
                 </div>
 
                 <!-- Vista Home: catálogo -->
                 <section id="home-view">
                     <div id="home-empty" class="home-empty">
-                        <img src="/icon.png" alt="" class="home-empty-logo">
-                        <h2>¿Qué quieres ver hoy?</h2>
-                        <p>Busca una película arriba, abre <b>Populares</b> o explora un género en el menú lateral.</p>
+                        <p>Busca una película o elige una categoría.</p>
+                        <button type="button" class="btn-ghost" data-proxy="browse-btn">Ver populares</button>
                     </div>
+
+                    <section id="continue-row" class="feature-row hidden" aria-label="Seguir viendo"></section>
+                    <section id="foryou-row" class="feature-row hidden" aria-label="Para ti"></section>
 
                     <div id="results-panel" class="results-panel hidden">
                         <div class="results-header">
-                            <span id="results-title">Elige un título</span>
-                            <div class="catalog-actions">
-                                <button id="load-more-btn" type="button" class="btn-ghost hidden">Cargar más</button>
-                                <button id="results-close" class="results-close" type="button" aria-label="Cerrar resultados">×</button>
-                            </div>
+                            <h2 id="results-title" class="results-title">Elige un título</h2>
+                            <button id="results-close" class="icon-btn results-close" type="button" aria-label="Cerrar resultados">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                            </button>
+                        </div>
+                        <div class="results-tools" id="results-tools">
+                            <label class="sort-select">
+                                <span class="visually-hidden">Ordenar</span>
+                                <select id="sort-select" aria-label="Ordenar">
+                                    <option value="popular">Más populares</option>
+                                    <option value="rating">Mejor valoradas</option>
+                                    <option value="year">Más recientes</option>
+                                    <option value="seeds">Más seeds</option>
+                                </select>
+                            </label>
+                            <button type="button" class="filter-chip" data-filter="hd">1080p+</button>
+                            <button type="button" class="filter-chip" data-filter="uhd">4K</button>
+                            <button type="button" class="filter-chip" data-filter="top">★ 7+</button>
+                            <button type="button" class="filter-chip" data-filter="es">Español</button>
+                            <button type="button" class="filter-chip filter-chip--surprise" id="surprise-btn">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l10 10h3M4 17h3l3-3M14 10l3-3h3M18 4l2 3-2 3M18 14l2 3-2 3"/></svg>
+                                Sorpréndeme
+                            </button>
                         </div>
                         <ul id="results-list" class="video-grid"></ul>
+                        <div class="results-footer">
+                            <button id="load-more-btn" type="button" class="btn-ghost hidden">Cargar más películas</button>
+                        </div>
                     </div>
                 </section>
 
+                <!-- Vista Mi lista -->
+                <section id="library-view" class="library-view hidden" aria-labelledby="library-title">
+                    <div class="results-header library-head">
+                        <h2 id="library-title" class="results-title">Mi lista</h2>
+                        <div class="library-tabs" role="tablist" aria-label="Biblioteca">
+                            <button type="button" class="library-tab active" role="tab" aria-selected="true" data-lib-tab="list">Mi lista</button>
+                            <button type="button" class="library-tab" role="tab" aria-selected="false" data-lib-tab="history">Historial</button>
+                        </div>
+                    </div>
+                    <div id="library-pane-list" role="tabpanel">
+                        <ul id="library-list" class="video-grid"></ul>
+                        <p id="library-empty" class="library-empty hidden">Aún no has guardado nada. Abre una película y toca <b>Mi lista</b>.</p>
+                    </div>
+                    <div id="library-pane-history" class="hidden" role="tabpanel">
+                        <div class="wh-toolbar">
+                            <p id="history-summary" class="wh-summary"></p>
+                            <input id="history-filter" class="wh-filter" type="search" placeholder="Buscar en el historial" aria-label="Buscar en el historial" autocomplete="off">
+                            <button id="history-clear" type="button" class="wh-clear">Borrar historial</button>
+                        </div>
+                        <div id="history-list"></div>
+                        <p id="history-empty" class="library-empty hidden">Todavía no has visto nada. Lo que reproduzcas aparecerá aquí.</p>
+                    </div>
+                </section>
+
+                <!-- Vista Descargas -->
+                <section id="downloads-view" class="downloads-view hidden" aria-label="Descargas"></section>
+
                 <!-- Vista Watch: reproductor -->
                 <section id="watch-view" class="watch-view hidden">
+                    <button id="watch-back" class="watch-back" type="button">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+                        Volver
+                    </button>
+
                     <div class="player-container">
-                        <div class="player-idle">TRANSMISIÓN OFFLINE</div>
+                        <div class="player-idle">
+                            <img src="/logo.svg" alt="" aria-hidden="true">
+                            <span>Preparando la transmisión…</span>
+                        </div>
                         <div id="video-mount"></div>
                     </div>
 
                     <div class="watch-meta">
                         <h1 id="watch-title" class="watch-title">Reproducción</h1>
-                        <div class="watch-stats" id="metrics-display">
-                            <span class="stat-badge">Progreso <b id="dl-progress">0%</b></span>
-                            <span class="stat-badge">Peers <b id="peer-count">0</b></span>
-                            <span class="stat-badge">↓ <b id="dl-speed">0 B/s</b></span>
-                            <span class="stat-badge">↑ <b id="ul-speed">0 B/s</b></span>
-                        </div>
+                        <dl class="watch-stats" id="metrics-display">
+                            <div class="stat"><dt>Descargado</dt><dd id="dl-progress">0%</dd></div>
+                            <div class="stat"><dt>Peers</dt><dd id="peer-count">0</dd></div>
+                            <div class="stat"><dt>Bajada</dt><dd id="dl-speed">0 B/s</dd></div>
+                            <div class="stat"><dt>Subida</dt><dd id="ul-speed">0 B/s</dd></div>
+                        </dl>
                     </div>
 
                     <div id="player-toolbar" class="player-toolbar" aria-label="Controles de audio y subtítulos"></div>
                 </section>
 
-                <!-- Modal: elegir calidad -->
-                <div id="torrent-panel" class="torrent-modal hidden">
+                <!-- Hoja: elegir calidad -->
+                <div id="torrent-panel" class="torrent-modal hidden" role="dialog" aria-modal="true" aria-labelledby="torrent-title">
                     <div class="torrent-modal-backdrop" id="torrent-backdrop"></div>
                     <div class="torrent-modal-card">
+                        <div class="sheet-handle" aria-hidden="true"></div>
                         <div class="torrent-header">
-                            <span id="torrent-title">Elige calidad y audio</span>
-                            <button id="torrent-back" class="torrent-back" type="button" aria-label="Cerrar">×</button>
+                            <div class="torrent-heading" id="torrent-details">
+                                <h2 id="torrent-title">Elige calidad y audio</h2>
+                            </div>
+                            <button id="torrent-back" class="icon-btn torrent-back" type="button" aria-label="Cerrar">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                            </button>
                         </div>
+                        <h3 class="sheet-section">Versiones <small>más seeds = arranca antes</small></h3>
                         <ul id="torrent-list" class="torrent-list"></ul>
+                        <div id="torrent-related" class="torrent-related"></div>
                     </div>
                 </div>
 
             </main>
         </div>
+
+        <!-- ============ Navegación inferior (móvil) ============ -->
+        <nav class="bottom-nav" id="bottom-nav" aria-label="Secciones">
+            <button type="button" class="bottom-nav-item active" data-nav="home">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V20h-5.5v-5.5h-5V20H4Z"/></svg>
+                <span>Inicio</span>
+            </button>
+            <button type="button" class="bottom-nav-item" data-nav="search">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+                <span>Buscar</span>
+            </button>
+            <button type="button" class="bottom-nav-item" data-nav="library">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10Z"/></svg>
+                <span>Mi lista</span>
+            </button>
+            <button type="button" class="bottom-nav-item" data-nav="downloads">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/></svg>
+                <span>Descargas</span>
+            </button>
+        </nav>
     </div>
 
-    <div id="sys-log" class="status-toast" role="status">Sistema listo.</div>
+    <div id="settings-panel" class="torrent-modal settings-modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="torrent-modal-backdrop" data-close-settings></div>
+        <div class="torrent-modal-card">
+            <div class="sheet-handle" aria-hidden="true"></div>
+            <div class="torrent-header">
+                <div class="torrent-heading"><h2 id="settings-title" class="settings-title">Ajustes</h2></div>
+                <button class="icon-btn torrent-back" type="button" aria-label="Cerrar" data-close-settings>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="settings-body">
+                <div class="setting">
+                    <span class="setting-label">Calidad preferida</span>
+                    <div class="segmented" data-setting="quality">
+                        <button type="button" data-value="auto">Auto</button>
+                        <button type="button" data-value="2160p">4K</button>
+                        <button type="button" data-value="1080p">1080p</button>
+                        <button type="button" data-value="720p">720p</button>
+                    </div>
+                    <p class="setting-hint">Se muestra primero en la lista de versiones. 720p gasta menos datos.</p>
+                </div>
+                <div class="setting">
+                    <span class="setting-label">Idioma de audio</span>
+                    <div class="segmented" data-setting="lang">
+                        <button type="button" data-value="auto">Auto</button>
+                        <button type="button" data-value="es">Español</button>
+                        <button type="button" data-value="en">Inglés</button>
+                    </div>
+                </div>
+                <div class="setting">
+                    <span class="setting-label">Sonido al empezar</span>
+                    <div class="segmented" data-setting="sound">
+                        <button type="button" data-value="on">Con sonido</button>
+                        <button type="button" data-value="muted">Silenciado</button>
+                    </div>
+                    <p class="setting-hint">Si el sistema no deja reproducir con sonido, verás el botón para activarlo.</p>
+                </div>
+                <div class="setting">
+                    <span class="setting-label">Subtítulos al empezar</span>
+                    <div class="segmented" data-setting="subs">
+                        <button type="button" data-value="auto">Auto</button>
+                        <button type="button" data-value="es">Español</button>
+                        <button type="button" data-value="en">Inglés</button>
+                        <button type="button" data-value="off">No</button>
+                    </div>
+                    <p class="setting-hint">Auto: español solo cuando el audio no está en español.</p>
+                </div>
+                <div class="setting">
+                    <span class="setting-label">Copia de seguridad</span>
+                    <div class="setting-actions">
+                        <button type="button" class="btn-ghost" id="backup-export">Exportar mis datos</button>
+                        <button type="button" class="btn-ghost" id="backup-import">Importar copia</button>
+                        <input type="file" id="backup-file" accept="application/json,.json" hidden>
+                    </div>
+                    <p class="setting-hint">Mi lista, historial, progreso y gustos en un archivo .json para pasarlos a otro dispositivo.</p>
+                </div>
+                <div class="setting">
+                    <span class="setting-label">Tus datos</span>
+                    <div class="setting-actions">
+                        <button type="button" class="btn-ghost" data-clear="search">Borrar historial de búsqueda</button>
+                        <button type="button" class="btn-ghost" data-clear="watch">Borrar "Seguir viendo"</button>
+                        <button type="button" class="btn-ghost" data-clear="taste">Reiniciar recomendaciones</button>
+                        <button type="button" class="btn-ghost" data-clear="favorites">Vaciar Mi lista</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="sys-log" class="status-toast" role="status" aria-live="polite">Sistema listo.</div>
 
     <div id="server-setup" class="server-setup hidden" role="dialog" aria-modal="true" aria-labelledby="server-setup-title">
         <div class="server-setup-card">
+            <span class="brand-tile brand-tile--lg"><img src="/logo.svg" alt="" width="56" height="56"></span>
             <h2 id="server-setup-title">Conectar al servidor</h2>
-            <p>La app Android necesita tu servidor Peñículas corriendo en PC o VPS (<code>npm start</code>).</p>
+            <p>La app necesita tu servidor Peñículas en marcha en un PC o VPS (<code>npm start</code>).</p>
             <label for="server-url-input">URL del servidor</label>
-            <input type="url" id="server-url-input" placeholder="https://xxxx.ngrok-free.app o http://192.168.1.10:3001" autocomplete="off">
-            <p class="server-setup-hint">Misma WiFi: usa la IP local de tu PC + puerto 3001. Desde fuera: ngrok o túnel HTTPS.</p>
+            <input type="url" id="server-url-input" placeholder="http://192.168.1.10:3001" autocomplete="off" inputmode="url">
+            <p class="server-setup-hint">En la misma WiFi: IP local del PC y puerto 3001. Desde fuera: ngrok o un túnel HTTPS.</p>
             <button id="server-save-btn" type="button" class="btn-primary">Conectar</button>
         </div>
     </div>

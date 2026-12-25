@@ -1,4 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="6" fill="#0a0a0a"/>
-  <polygon points="12,8 24,16 12,24" fill="#00ff88"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="200 200 624 624">
+  <g fill="#C20C38">
+    <path d="M250 257H490A159 159 0 0 1 490 575H420V507H490A91 91 0 0 0 490 325H322V478H250Z"/>
+    <path d="M250 508H420V575H322V725L250 767Z"/>
+  </g>
+  <g fill="#2B2B2B">
+    <path fill-rule="evenodd" d="M352 355H468L772 522L420 725V420H388V478H352ZM485 425L655 522L485 620Z"/>
+    <rect x="352" y="605" width="36" height="120"/>
+  </g>
 </svg>

@@ -1,7 +1,21 @@
+function safeDecode(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // URL mal formada (p. ej. '%' suelto): usar el texto tal cual en vez de lanzar URIError
+    return value;
+  }
+}
+
 /** Rutas tipo /search=Star Wars IV, /browse, /watch=HASH */
 export function parseRoute(pathname = '/', search = '') {
-  const path = decodeURIComponent(pathname || '/').replace(/\/+$/, '') || '/';
-  const params = new URLSearchParams(search);
+  const path = safeDecode(pathname || '/').replace(/\/+$/, '') || '/';
+  let params;
+  try {
+    params = new URLSearchParams(search || '');
+  } catch {
+    params = new URLSearchParams();
+  }
 
   if (path === '/') {
     const q = params.get('q') || params.get('search');
@@ -10,19 +24,22 @@ export function parseRoute(pathname = '/', search = '') {
   }
 
   if (path === '/browse') return { type: 'browse' };
+  if (path === '/mi-lista') return { type: 'library' };
+  if (path === '/historial') return { type: 'history' };
+  if (path === '/descargas') return { type: 'downloads' };
   if (path === '/latino') return { type: 'latino' };
 
   let match = path.match(/^\/search=(.+)$/i);
   if (match) return { type: 'search', query: match[1].trim() };
 
   match = path.match(/^\/search\/(.+)$/i);
-  if (match) return { type: 'search', query: decodeURIComponent(match[1]).trim() };
+  if (match) return { type: 'search', query: safeDecode(match[1]).trim() };
 
   match = path.match(/^\/genre=(.+)$/i);
   if (match) return { type: 'genre', id: match[1].trim() };
 
   match = path.match(/^\/genre\/(.+)$/i);
-  if (match) return { type: 'genre', id: decodeURIComponent(match[1]).trim() };
+  if (match) return { type: 'genre', id: safeDecode(match[1]).trim() };
 
   match = path.match(/^\/watch[=/]([a-f0-9]{40})$/i);
   if (match) {
@@ -43,6 +60,12 @@ export function routePath(route) {
       return `/search=${encodeURIComponent(route.query)}`;
     case 'browse':
       return '/browse';
+    case 'library':
+      return '/mi-lista';
+    case 'history':
+      return '/historial';
+    case 'downloads':
+      return '/descargas';
     case 'latino':
       return '/latino';
     case 'genre':

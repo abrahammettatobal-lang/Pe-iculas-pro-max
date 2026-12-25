@@ -14,12 +14,17 @@
     "build:mobile-server": "node scripts/build-mobile-server.mjs",
     "cap:sync": "npm run build && npm run build:mobile-server && npx cap sync android",
     "android:open": "npx cap open android",
-    "android:apk": "npm run cap:sync && powershell -ExecutionPolicy Bypass -File scripts/android-apk.ps1"
+    "android:apk": "npm run cap:sync && powershell -ExecutionPolicy Bypass -File scripts/android-apk.ps1",
+    "build:desktop-server": "node scripts/build-desktop-server.mjs",
+    "desktop:exe": "npm run build && npm run build:desktop-server && electron-builder --win portable --x64",
+    "desktop:installer": "npm run build && npm run build:desktop-server && electron-builder --win nsis --x64",
+    "desktop:linux": "npm run build && npm run build:desktop-server && electron-builder --linux AppImage deb --x64"
   },
   "dependencies": {
     "@capacitor/android": "^7.6.8",
     "@capacitor/app": "^7.1.2",
     "@capacitor/core": "^7.6.8",
+    "@fontsource-variable/archivo": "^5.3.0",
     "capacitor-nodejs": "https://github.com/hampoelz/capacitor-nodejs/releases/download/v1.0.0-beta.9/capacitor-nodejs.tgz",
     "esbuild": "^0.28.1",
     "express": "^4.21.2",
@@ -31,7 +36,94 @@
   "devDependencies": {
     "@capacitor/cli": "^7.6.8",
     "concurrently": "^9.2.0",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "vite": "^6.3.5",
     "vite-plugin-node-polyfills": "^0.28.0"
+  },
+  "main": "electron/main.cjs",
+  "description": "Peñículas Pro Max — streaming P2P",
+  "author": "Peñículas Pro Max",
+  "homepage": "https://github.com/abrahammettatobal-lang/Pe-iculas-pro-max",
+  "build": {
+    "appId": "com.peniculas.promax.desktop",
+    "productName": "PeniculasProMax",
+    "directories": {
+      "output": "release/desktop-build"
+    },
+    "files": [
+      "electron/**",
+      "dist/**",
+      "package.json",
+      "!dist/nodejs/**",
+      "!**/node_modules/**/*"
+    ],
+    "asar": true,
+    "npmRebuild": false,
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "electron/icon.png",
+      "extraResources": [
+        {
+          "from": "node_modules/ffmpeg-static/ffmpeg.exe",
+          "to": "ffmpeg.exe"
+        }
+      ]
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "electron/icon.png",
+      "category": "AudioVideo",
+      "executableName": "peniculas-pro-max",
+      "maintainer": "abrahammettatobal-lang <abrahammettatobal-lang@users.noreply.github.com>",
+      "artifactName": "PeniculasProMax-${version}-${arch}.${ext}",
+      "desktop": {
+        "entry": {
+          "Name": "Peñículas Pro Max"
+        }
+      },
+      "extraResources": [
+        {
+          "from": "node_modules/ffmpeg-static/ffmpeg",
+          "to": "ffmpeg"
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "PeniculasProMax.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "Peñículas Pro Max",
+      "uninstallDisplayName": "Peñículas Pro Max",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "language": "3082",
+      "artifactName": "PeniculasProMax-Setup-${version}.exe"
+    }
   }
 }

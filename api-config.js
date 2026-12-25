@@ -23,6 +23,8 @@ export function isWebBrowser() {
 
   const platform = Capacitor.getPlatform();
   if (platform === 'web') return true;
+  // APK: el WebView sirve desde http://localhost (sin puerto); no es un navegador de PC
+  if (Capacitor.isNativePlatform()) return false;
 
   const { hostname, port, protocol } = window.location;
   if (protocol === 'file:') return true;
@@ -117,6 +119,17 @@ async function probeHealth(base, timeoutMs = 4000) {
   }
 }
 
+/** Quita un listener de capacitor-nodejs (addListener devuelve una Promise del handle). */
+function releaseNodeListener(NodeJS, handlePromise) {
+  Promise.resolve(handlePromise)
+    .then((handle) => {
+      if (!handle) return undefined;
+      if (typeof NodeJS?.removeListener === 'function') return NodeJS.removeListener(handle);
+      return handle.remove?.();
+    })
+    .catch(() => {});
+}
+
 async function bridgeApiFetch(path, options = {}) {
   const NodeJS = await getNodeJS();
   if (!NodeJS) throw new Error('Bridge Node.js no disponible');
@@ -131,41 +144,67 @@ async function bridgeApiFetch(path, options = {}) {
         : JSON.stringify(options.body)
       : '';
   const timeoutMs = options.timeoutMs ?? 120000;
+  const signal = options.signal;
+
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
 
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      listener.remove();
-      reject(new Error('Timeout del motor P2P'));
+    let settled = false;
+    let listener = null;
+    let timer = null;
+
+    const finish = () => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      releaseNodeListener(NodeJS, listener);
+      return true;
+    };
+
+    function onAbort() {
+      if (finish()) reject(new DOMException('Aborted', 'AbortError'));
+    }
+
+    timer = setTimeout(() => {
+      if (finish()) reject(new Error('Timeout del motor P2P'));
     }, timeoutMs);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
 
-    const listener = NodeJS.addListener('api-fetch-response', (event) => {
-      const [id, status, bodyText, contentType] = event.args || [];
-      if (id !== reqId) return;
-      clearTimeout(timer);
-      listener.remove();
-      resolve({
-        ok: status >= 200 && status < 300,
-        status,
-        headers: new Headers({ 'Content-Type': contentType || 'application/json' }),
-        async json() {
-          return JSON.parse(bodyText || '{}');
-        },
-        async text() {
-          return bodyText || '';
-        },
-        async arrayBuffer() {
-          return new TextEncoder().encode(bodyText || '').buffer;
-        }
+    try {
+      listener = NodeJS.addListener('api-fetch-response', (event) => {
+        const [id, status, bodyText, contentType] = event.args || [];
+        if (id !== reqId) return;
+        if (!finish()) return;
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          headers: new Headers({ 'Content-Type': contentType || 'application/json' }),
+          async json() {
+            return JSON.parse(bodyText || '{}');
+          },
+          async text() {
+            return bodyText || '';
+          },
+          async arrayBuffer() {
+            return new TextEncoder().encode(bodyText || '').buffer;
+          }
+        });
       });
-    });
+    } catch (err) {
+      if (finish()) reject(err);
+      return;
+    }
 
-    NodeJS.send({
-      eventName: 'api-fetch',
-      args: [reqId, method, normalizedPath, body]
-    }).catch((err) => {
-      clearTimeout(timer);
-      listener.remove();
-      reject(err);
+    Promise.resolve(
+      NodeJS.send({
+        eventName: 'api-fetch',
+        args: [reqId, method, normalizedPath, body]
+      })
+    ).catch((err) => {
+      if (finish()) reject(err);
     });
   });
 }
@@ -192,27 +231,53 @@ async function waitForServerPort(timeoutMs = 30000) {
   if (!NodeJS) return null;
 
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(null), timeoutMs);
-    NodeJS.addListener('server-ready', (event) => {
-      const [payload] = event.args || [];
-      if (!payload?.ok || !payload?.port) return;
+    let listener = null;
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
-      const base = `http://127.0.0.1:${payload.port}`;
-      resolvedEmbeddedUrl = base;
-      localStorage.setItem(EMBEDDED_SERVER_KEY, base);
-      resolve(base);
-    });
+      // Antes el listener 'server-ready' nunca se quitaba (fuga en cada arranque/reintento)
+      releaseNodeListener(NodeJS, listener);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    try {
+      listener = NodeJS.addListener('server-ready', (event) => {
+        const [payload] = event.args || [];
+        if (!payload?.ok || !payload?.port) return;
+        const base = `http://127.0.0.1:${payload.port}`;
+        resolvedEmbeddedUrl = base;
+        localStorage.setItem(EMBEDDED_SERVER_KEY, base);
+        finish(base);
+      });
+    } catch {
+      finish(null);
+    }
   });
+}
+
+let lastHealthyAt = 0;
+const HEALTH_TTL_MS = 30000;
+
+/** Olvida el último "servidor OK" (tras un fallo de red) para volver a comprobarlo. */
+export function markBackendUnhealthy() {
+  lastHealthyAt = 0;
 }
 
 export async function waitForDevBackend(timeoutMs = 20000) {
   if (!isWebBrowser()) return true;
+  // Antes se pedía /api/health antes de CADA llamada (el doble de peticiones).
+  if (Date.now() - lastHealthyAt < HEALTH_TTL_MS) return true;
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const res = await fetch('/api/health', { cache: 'no-store' });
-      if (res.ok) return true;
+      if (res.ok) {
+        lastHealthyAt = Date.now();
+        return true;
+      }
     } catch {
       // servidor aún arrancando
     }
@@ -229,9 +294,13 @@ export function ensureMobileBackend(timeoutMs = 60000, onProgress) {
   if (backendReadyPromise) return backendReadyPromise;
 
   backendReadyPromise = (async () => {
-    const NodeJS = await getNodeJS();
+    const NodeJS = await getNodeJS().catch(() => null);
     if (NodeJS) {
-      await NodeJS.whenReady();
+      // whenReady() puede no resolverse nunca si el runtime Node falla: no bloquear para siempre
+      await Promise.race([
+        Promise.resolve(NodeJS.whenReady()).catch(() => {}),
+        new Promise((r) => setTimeout(r, Math.min(timeoutMs, 30000)))
+      ]);
     }
 
     const portWait = waitForServerPort(Math.min(timeoutMs, 45000));
@@ -273,9 +342,14 @@ export function ensureMobileBackend(timeoutMs = 60000, onProgress) {
       await new Promise((r) => setTimeout(r, 800));
     }
 
-    backendReadyPromise = null;
     throw new Error('El motor P2P no respondió. Cierra la app por completo y ábrela de nuevo.');
   })();
+
+  // Si falla por cualquier motivo, permitir reintentar en la próxima llamada
+  const current = backendReadyPromise;
+  current.catch(() => {
+    if (backendReadyPromise === current) backendReadyPromise = null;
+  });
 
   return backendReadyPromise;
 }

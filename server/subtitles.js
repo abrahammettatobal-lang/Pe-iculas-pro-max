@@ -4,7 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { fetchOpenSubtitles } from './sources/opensubtitles.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CACHE_ROOT = path.join(__dirname, '.cache', 'subtitles');
+// En Android el directorio del bundle puede no ser escribible: usar DATADIR.
+// En el .exe (Electron) el bundle está dentro de app.asar (solo lectura): usar PPM_CACHE_DIR.
+const CACHE_ROOT = process.env.PPM_CACHE_DIR
+  ? path.join(process.env.PPM_CACHE_DIR, 'subtitles')
+  : process.env.DATADIR
+  ? path.join(process.env.DATADIR, 'cache', 'subtitles')
+  : path.join(__dirname, '.cache', 'subtitles');
 
 const SUB_EXTS = ['.srt', '.vtt', '.ass'];
 const LANG_FROM_NAME = [
@@ -173,7 +179,7 @@ function assTimeToVtt(t) {
   return `${m[1]}:${m[2]}:${m[3]}.${cs}`;
 }
 
-function toVttFromRaw(text, fileName) {
+export function toVttFromRaw(text, fileName) {
   const lower = (fileName || '').toLowerCase();
   if (lower.endsWith('.vtt')) {
     return text.startsWith('WEBVTT') ? text : `WEBVTT\n\n${text}`;
@@ -195,7 +201,11 @@ function cachePath(hash, trackId) {
 
 export function cleanupSubtitleCache(hash) {
   const dir = cacheDir(hash);
-  resolveCache.delete(hash.toLowerCase());
+  // Las claves son `${hash}:...` — borrar todas las de este torrent (antes se filtraban en memoria).
+  const prefix = `${hash.toLowerCase()}:`;
+  for (const key of resolveCache.keys()) {
+    if (key.startsWith(prefix)) resolveCache.delete(key);
+  }
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
