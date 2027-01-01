@@ -70,7 +70,7 @@ export function renderDetails(el, movie, { title, subtitle, favorite, onFavorite
         ${svg(ICON.heart)}<span>${favorite ? 'En Mi lista' : 'Mi lista'}</span>
       </button>
       <button type="button" class="md-action md-share">${svg(ICON.share)}<span>Compartir</span></button>
-      <a class="md-action md-trailer hidden" target="_blank" rel="noopener noreferrer">${svg(ICON.play)}<span>Tráiler</span></a>
+      <button type="button" class="md-action md-trailer hidden">${svg(ICON.play)}<span>Tráiler</span></button>
       <button type="button" class="md-action md-dismiss">${svg(ICON.hide)}<span>No me interesa</span></button>
     </div>
   `;
@@ -83,6 +83,10 @@ export function renderDetails(el, movie, { title, subtitle, favorite, onFavorite
   favBtn.addEventListener('click', () => setFavorite(onFavorite?.()));
   el.querySelector('.md-share').addEventListener('click', () => onShare?.());
   el.querySelector('.md-dismiss').addEventListener('click', () => onDismiss?.());
+  const trailerBtn = el.querySelector('.md-trailer');
+  trailerBtn.addEventListener('click', () => {
+    if (trailerBtn.dataset.yt) openTrailer(trailerBtn.dataset.yt, title || movie.title);
+  });
 
   const synopsis = el.querySelector('.md-synopsis');
   synopsis.addEventListener('click', () => synopsis.classList.toggle('is-open'));
@@ -108,12 +112,48 @@ export function renderDetails(el, movie, { title, subtitle, favorite, onFavorite
           .map((g) => `<span>${esc(genreEs(g))}</span>`).join('');
       }
       if (details.yt_trailer_code) {
-        const a = el.querySelector('.md-trailer');
-        a.href = `https://www.youtube.com/watch?v=${encodeURIComponent(details.yt_trailer_code)}`;
-        a.classList.remove('hidden');
+        trailerBtn.dataset.yt = details.yt_trailer_code;
+        trailerBtn.classList.remove('hidden');
       }
     }
   };
+}
+
+/** Reproduce el tráiler de YouTube dentro de la app, en un visor superpuesto. */
+export function openTrailer(code, name = '') {
+  document.querySelector('.trailer-overlay')?.remove();
+  const id = encodeURIComponent(code);
+  const overlay = document.createElement('div');
+  overlay.className = 'trailer-overlay';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', `Tráiler${name ? ` de ${name}` : ''}`);
+  overlay.innerHTML = `
+    <div class="trailer-box">
+      <div class="trailer-bar">
+        <span class="trailer-name">${esc(name ? `Tráiler · ${name}` : 'Tráiler')}</span>
+        <button type="button" class="trailer-close" aria-label="Cerrar tráiler">✕</button>
+      </div>
+      <div class="trailer-frame">
+        <iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&playsinline=1&modestbranding=1"
+          title="Tráiler" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen
+          referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      </div>
+    </div>
+  `;
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    overlay.remove();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close(); }
+  };
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  overlay.querySelector('.trailer-close').addEventListener('click', close);
+  document.addEventListener('keydown', onKey, true);
+  document.body.appendChild(overlay);
+  overlay.querySelector('.trailer-close').focus();
+  return close;
 }
 
 /** Comparte el título con la hoja nativa del sistema o lo copia al portapapeles. */

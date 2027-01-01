@@ -13,6 +13,10 @@ import {
   isEnabled as isJackettEnabled
 } from './sources/jackett.js';
 import { fetchStreams as fetchTorrentioStreams } from './sources/torrentio.js';
+import { fetchStremioTorrents, isStremioEnabled, stremioHealth } from './sources/stremio.js';
+import * as x1337 from './sources/x1337.js';
+import * as tgx from './sources/torrentgalaxy.js';
+import * as nyaa from './sources/nyaa.js';
 import { withPosters } from './posters.js';
 import {
   YTS_PAGE_LIMIT,
@@ -91,10 +95,11 @@ const PORT = process.env.PORT || 3001;
 const VIDEO_EXTS = ['.mp4', '.mkv', '.webm', '.avi', '.mov', '.m4v'];
 const startedAt = Date.now();
 
-// Fuentes activas: si no se indica, todas las disponibles. `ENABLED_SOURCES=yts,apibay,torrentio`.
-const ALL_SOURCES = ['yts', 'apibay', 'jackett', 'torrentio'];
+// Fuentes activas: si no se indica, todas las disponibles.
+// `ENABLED_SOURCES=yts,apibay,1337x,tgx,nyaa,torrentio` o `PPM_SOURCES=...` como alias.
+const ALL_SOURCES = ['yts', 'apibay', 'jackett', 'torrentio', 'stremio', '1337x', 'tgx', 'nyaa'];
 const ENABLED_SOURCES = (() => {
-  const raw = (process.env.ENABLED_SOURCES || '').trim();
+  const raw = (process.env.ENABLED_SOURCES || process.env.PPM_SOURCES || '').trim();
   if (!raw) return new Set(ALL_SOURCES);
   const set = new Set(raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
   return set.size ? set : new Set(ALL_SOURCES);
@@ -338,7 +343,7 @@ function collectHashes(movies) {
   return set;
 }
 
-function mergeCatalog(ytsMovies, latinoMovies, jackettMovies = []) {
+function mergeCatalog(ytsMovies, latinoMovies, extraMovies = []) {
   const latinoHashes = new Set(latinoMovies.map((m) => m.torrents?.[0]?.hash).filter(Boolean));
   const seenYts = new Set();
   const ytsFiltered = ytsMovies.filter((m) => {
@@ -356,9 +361,9 @@ function mergeCatalog(ytsMovies, latinoMovies, jackettMovies = []) {
     ...ytsFiltered.map((m) => normalizeMovie({ ...m, source: 'yts', language: 'en' }))
   ];
 
-  // Jackett aporta releases extra. Si comparte imdb con algo ya en la lista, se fusionan torrents;
-  // si es una peli nueva, se añade. Dedupe por hash contra todo lo ya aceptado.
-  if (jackettMovies.length) {
+  // Jackett, 1337x, TGX, Nyaa aportan releases extra: si comparten imdb con algo ya en la
+  // lista se fusionan torrents; si es una peli nueva se añade. Dedupe por hash contra todo lo aceptado.
+  if (extraMovies.length) {
     const allHashes = collectHashes(merged);
     const byImdb = new Map();
     for (const m of merged) {
@@ -366,7 +371,7 @@ function mergeCatalog(ytsMovies, latinoMovies, jackettMovies = []) {
       if (imdb) byImdb.set(imdb, m);
     }
 
-    for (const jm of jackettMovies) {
+    for (const jm of extraMovies) {
       const imdb = jm.imdb_code?.toLowerCase();
       const existing = imdb ? byImdb.get(imdb) : null;
       const newTorrents = (jm.torrents ?? []).filter((t) => t?.hash && !allHashes.has(t.hash.toLowerCase()));
@@ -385,6 +390,12 @@ function mergeCatalog(ytsMovies, latinoMovies, jackettMovies = []) {
   }
 
   return merged.sort((a, b) => movieMaxSeeds(b) - movieMaxSeeds(a));
+}
+
+/** Llama una fuente solo si está habilitada; si no, devuelve un resultado 'disabled'. */
+function runOptional(name, label, fn) {
+  if (!sourceEnabled(name)) return Promise.resolve({ status: 'disabled', movies: [] });
+  return runSource(label, fn);
 }
 
 /** Ejecuta una fuente y nunca lanza: { status: 'ok'|'empty'|'error', movies }. */
@@ -449,30 +460,44 @@ app.get('/api/search', asyncRoute(async (req, res) => {
 
   if (!payload) {
     // Fuentes en paralelo; si una cae se devuelven resultados parciales.
-    const [yts, latino, jackett] = await Promise.all([
+    const [yts, latino, jackett, ex1337, exTgx, exNyaa] = await Promise.all([
       sourceEnabled('yts')
         ? runSource('search:yts', () => searchYts(query))
         : Promise.resolve({ status: 'disabled', movies: [] }),
       sourceEnabled('apibay')
         ? runSource('search:apibay', () => searchApibayLatino(query))
         : Promise.resolve({ status: 'disabled', movies: [] }),
-      runJackett('search:jackett', () => fetchJackettCatalog(query))
+      runJackett('search:jackett', () => fetchJackettCatalog(query)),
+      runOptional('1337x', 'search:1337x', () => x1337.fetchCatalog(query)),
+      runOptional('tgx', 'search:tgx', () => tgx.fetchCatalog(query)),
+      runOptional('nyaa', 'search:nyaa', () => nyaa.fetchCatalog(query))
     ]);
     latino.movies = await withPosters(latino.movies, yts.movies);
-    const merged = mergeCatalog(yts.movies, latino.movies, jackett.movies);
+    const extras = [...jackett.movies, ...ex1337.movies, ...exTgx.movies, ...exNyaa.movies];
+    const merged = mergeCatalog(yts.movies, latino.movies, extras);
     payload = {
       status: 'ok',
       data: {
         movie_count: merged.length,
         latino_count: latino.movies.length,
         jackett_count: jackett.movies.length,
+        '1337x_count': ex1337.movies.length,
+        tgx_count: exTgx.movies.length,
+        nyaa_count: exNyaa.movies.length,
         movies: merged
       },
-      sources: { yts: yts.status, latino: latino.status, jackett: jackett.status },
-      partial: [yts, latino, jackett].some((s) => s.status === 'error')
+      sources: {
+        yts: yts.status,
+        latino: latino.status,
+        jackett: jackett.status,
+        '1337x': ex1337.status,
+        tgx: exTgx.status,
+        nyaa: exNyaa.status
+      },
+      partial: [yts, latino, jackett, ex1337, exTgx, exNyaa].some((s) => s.status === 'error')
     };
 
-    const realSources = [yts, latino, jackett].filter((s) => s.status !== 'disabled');
+    const realSources = [yts, latino, jackett, ex1337, exTgx, exNyaa].filter((s) => s.status !== 'disabled');
     if (!merged.length) {
       if (realSources.length && realSources.every((s) => s.status === 'error')) {
         sendError(res, 503, 'Fuentes de catálogo no disponibles. Inténtalo de nuevo en unos segundos.');
@@ -481,7 +506,7 @@ app.get('/api/search', asyncRoute(async (req, res) => {
       }
       return;
     }
-    catalogCache.set(key, payload, cacheTtlFor(yts, latino, jackett));
+    catalogCache.set(key, payload, cacheTtlFor(yts, latino, jackett, ex1337, exTgx, exNyaa));
   }
 
   res.json(payload);
@@ -497,7 +522,10 @@ app.get('/api/browse', asyncRoute(async (req, res) => {
   res.setHeader('X-Cache', payload ? 'HIT' : 'MISS');
 
   if (!payload) {
-    const [latino, yts, jackett] = await Promise.all([
+    const emptyWhenLatino = latinoOnly
+      ? Promise.resolve({ status: 'empty', movies: [] })
+      : null;
+    const [latino, yts, jackett, ex1337, exTgx, exNyaa] = await Promise.all([
       sourceEnabled('apibay')
         ? runSource('browse:apibay', () => browseApibayLatino(page, genre, latinoOnly))
         : Promise.resolve({ status: 'disabled', movies: [] }),
@@ -508,15 +536,17 @@ app.get('/api/browse', asyncRoute(async (req, res) => {
           if (movies === null) throw new Error('YTS sin respuesta');
           return movies;
         }),
-      latinoOnly
-        ? Promise.resolve({ status: 'empty', movies: [] })
-        : runJackett('browse:jackett', () => fetchJackettBrowse(page, genre))
+      emptyWhenLatino ?? runJackett('browse:jackett', () => fetchJackettBrowse(page, genre)),
+      emptyWhenLatino ?? runOptional('1337x', 'browse:1337x', () => x1337.fetchBrowse(page, genre)),
+      emptyWhenLatino ?? runOptional('tgx', 'browse:tgx', () => tgx.fetchBrowse(page, genre)),
+      emptyWhenLatino ?? runOptional('nyaa', 'browse:nyaa', () => nyaa.fetchBrowse(page, genre))
     ]);
 
     latino.movies = await withPosters(latino.movies, yts.movies);
+    const extras = latinoOnly ? [] : [...jackett.movies, ...ex1337.movies, ...exTgx.movies, ...exNyaa.movies];
     const merged = latinoOnly
       ? latino.movies.map(normalizeMovie)
-      : mergeCatalog(yts.movies, latino.movies, jackett.movies);
+      : mergeCatalog(yts.movies, latino.movies, extras);
 
     if (latinoOnly && !latino.movies.length) {
       sendError(res, 503, 'Catálogo latino no disponible ahora. Prueba buscar una película concreta (ej. Harry Potter 3).');
@@ -535,12 +565,22 @@ app.get('/api/browse', asyncRoute(async (req, res) => {
         movie_count: merged.length,
         latino_count: latino.movies.length,
         jackett_count: jackett.movies.length,
+        '1337x_count': ex1337.movies.length,
+        tgx_count: exTgx.movies.length,
+        nyaa_count: exNyaa.movies.length,
         movies: merged
       },
-      sources: { yts: yts.status, latino: latino.status, jackett: jackett.status },
-      partial: [yts, latino, jackett].some((s) => s.status === 'error')
+      sources: {
+        yts: yts.status,
+        latino: latino.status,
+        jackett: jackett.status,
+        '1337x': ex1337.status,
+        tgx: exTgx.status,
+        nyaa: exNyaa.status
+      },
+      partial: [yts, latino, jackett, ex1337, exTgx, exNyaa].some((s) => s.status === 'error')
     };
-    catalogCache.set(key, payload, cacheTtlFor(yts, latino, jackett));
+    catalogCache.set(key, payload, cacheTtlFor(yts, latino, jackett, ex1337, exTgx, exNyaa));
   }
 
   res.json(payload);
@@ -569,6 +609,25 @@ async function enrichWithTorrentio(movie) {
   }
 }
 
+/** Añade streams de los addons Stremio configurados en PPM_STREMIO_ADDONS. */
+async function enrichWithStremio(movie) {
+  if (!sourceEnabled('stremio') || !isStremioEnabled()) return movie;
+  const imdb = movie?.imdb_code;
+  if (!imdb || !/^tt\d+$/i.test(imdb)) return movie;
+  try {
+    const extra = await fetchStremioTorrents(imdb);
+    if (!extra.length) return movie;
+    const existingHashes = new Set((movie.torrents ?? []).map((t) => t.hash?.toLowerCase()).filter(Boolean));
+    const fresh = extra.filter((t) => !existingHashes.has(t.hash.toLowerCase()));
+    if (!fresh.length) return movie;
+    const torrents = [...(movie.torrents ?? []), ...fresh].sort((a, b) => (b.seeds ?? 0) - (a.seeds ?? 0));
+    return { ...movie, torrents };
+  } catch (err) {
+    console.warn('[stremio:movie]', err?.message || err);
+    return movie;
+  }
+}
+
 app.get('/api/movie/:id', asyncRoute(async (req, res) => {
   const id = String(req.params.id).trim();
   if (!/^(tt\d{5,10}|\d{1,9})$/i.test(id)) {
@@ -580,7 +639,8 @@ app.get('/api/movie/:id', asyncRoute(async (req, res) => {
     sendError(res, 404, 'Película no encontrada');
     return;
   }
-  const movie = await enrichWithTorrentio(base);
+  const afterTorrentio = await enrichWithTorrentio(base);
+  const movie = await enrichWithStremio(afterTorrentio);
   res.json({ status: 'ok', data: { movie } });
 }));
 
@@ -653,6 +713,23 @@ app.get('/api/movie/:id/related', asyncRoute(async (req, res) => {
   res.json(payload);
 }));
 
+// Streams HTTP directos por imdb_id (plan A; el torrent es plan B).
+app.get('/api/movie/:id/streams', asyncRoute(async (req, res) => {
+  const id = String(req.params.id).trim();
+  if (!/^(tt\d{5,10}|\d{5,10})$/i.test(id)) {
+    sendError(res, 400, 'ID inválido (usa código IMDb tt…)');
+    return;
+  }
+  const preferLang = req.query.lang === 'es' || req.query.es === '1' ? 'es' : undefined;
+  const payload = await resolveStreams(id, { preferLang });
+  if (payload.status === 'empty') {
+    res.setHeader('Cache-Control', 'no-store');
+  } else {
+    res.setHeader('Cache-Control', 'public, max-age=60');
+  }
+  res.json(payload);
+}));
+
 // --- Estado -----------------------------------------------------------------
 
 app.get('/api/health', (_req, res) => {
@@ -669,6 +746,7 @@ app.get('/api/health', (_req, res) => {
       apibay: true,
       jackett: isJackettEnabled(),
       torrentio: sourceEnabled('torrentio'),
+      stremio: sourceEnabled('stremio') && isStremioEnabled(),
       aacTranscode: isFfmpegAvailable(),
       hlsTranscode: isFfmpegAvailable(),
       openSubtitles: isOpenSubtitlesConfigured(),
@@ -703,13 +781,18 @@ app.get('/api/health/sources', asyncRoute(async (_req, res) => {
     ? fetchTorrentioStreams('tt0133093').then((items) => (items.length ? 'ok' : 'empty')).catch(() => 'error')
     : Promise.resolve('disabled');
 
-  const [yts, apibay, jackett, torrentio] = await Promise.all([ytsCheck, apibayCheck, jackettCheck, torrentioCheck]);
+  const stremioCheck = !sourceEnabled('stremio') || !isStremioEnabled()
+    ? Promise.resolve('disabled')
+    : fetchStremioTorrents('tt0133093').then((items) => (items.length ? 'ok' : 'empty')).catch(() => 'error');
+
+  const [yts, apibay, jackett, torrentio, stremio] = await Promise.all([ytsCheck, apibayCheck, jackettCheck, torrentioCheck, stremioCheck]);
   res.json({
     yts,
     apibay,
     jackett,
     torrentio,
-    backend: { jackett: getJackettStatus() },
+    stremio,
+    backend: { jackett: getJackettStatus(), stremio: stremioHealth() },
     enabled: [...ENABLED_SOURCES]
   });
 }));

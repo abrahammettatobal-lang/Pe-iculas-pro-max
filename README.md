@@ -144,11 +144,107 @@ scripts/             # Build APK, servidor móvil
 ## Variables de entorno
 
 
-| Variable                   | Descripción                                |
-| -------------------------- | ------------------------------------------ |
-| `OPENSUBTITLES_API_KEY`    | Clave API OpenSubtitles (opcional)         |
-| `OPENSUBTITLES_USER_AGENT` | Identificador de la app para OpenSubtitles |
-| `PORT`                     | Puerto del servidor (default `3001`)       |
+| Variable                   | Descripción                                                                 |
+| -------------------------- | --------------------------------------------------------------------------- |
+| `OPENSUBTITLES_API_KEY`    | Clave API OpenSubtitles (opcional)                                          |
+| `OPENSUBTITLES_USER_AGENT` | Identificador de la app para OpenSubtitles                                  |
+| `PORT`                     | Puerto del servidor (default `3001`)                                        |
+| `JACKETT_URL`              | URL de Jackett, ej. `http://localhost:9117` (opcional)                      |
+| `JACKETT_API_KEY`          | API key de Jackett                                                          |
+| `JACKETT_INDEXERS`         | CSV de indexers a consultar, `all` por defecto                              |
+| `PROWLARR_URL`             | URL de Prowlarr (alternativa a Jackett; si está, gana)                      |
+| `PROWLARR_API_KEY`         | API key de Prowlarr                                                         |
+| `TORRENTIO_URL`            | URL base del addon Torrentio (por defecto la pública)                       |
+| `ENABLED_SOURCES`          | CSV de fuentes activas: `yts,apibay,jackett,torrentio`. Vacío = todas       |
+
+
+## Configurar Jackett
+
+Jackett expone decenas de trackers tras una única API Torznab. Con Jackett en marcha,
+las búsquedas de Peñículas mezclan YTS + Apibay + Jackett en un mismo resultado JSON.
+
+1. **Instala Jackett en Docker** (recomendado):
+
+   ```bash
+   docker run -d \
+     --name jackett \
+     -p 9117:9117 \
+     -v jackett-config:/config \
+     --restart unless-stopped \
+     lscr.io/linuxserver/jackett:latest
+   ```
+
+2. Abre **[http://localhost:9117](http://localhost:9117)**, añade tus indexers
+   (1337x, RARBG, YTS, ThePirateBay, etc.) y copia la **API Key** que aparece arriba.
+
+3. Añade al `.env`:
+
+   ```env
+   JACKETT_URL=http://localhost:9117
+   JACKETT_API_KEY=tu_api_key_aqui
+   JACKETT_INDEXERS=all
+   ```
+
+4. Reinicia `npm run dev`. En el log verás desaparecer `[jackett] disabled`.
+
+Comprueba con:
+
+```bash
+curl "http://localhost:3001/api/health/sources"
+curl "http://localhost:3001/api/search?q=oppenheimer"
+```
+
+La respuesta incluye releases de YTS + Apibay + Jackett en el mismo JSON, deduplicados.
+
+### Prowlarr (alternativa)
+
+Si prefieres Prowlarr (API JSON en vez de XML, algo más limpia), define
+`PROWLARR_URL` + `PROWLARR_API_KEY` en el `.env`. Cuando están ambos configurados,
+Prowlarr gana sobre Jackett.
+
+### Torrentio
+
+El addon de Stremio **Torrentio** se usa automáticamente al abrir la ficha de una
+película (requiere `imdb_code`). Añade releases de varios trackers sin configuración;
+responde en `GET /api/movie/:imdb_code`. No usa API key, pero se limita a 3 req/s.
+
+### Stremio multi-addon
+
+Además de Torrentio puedes apilar **varios addons Stremio** (Comet, MediaFusion,
+Jackettio, Orion, etc.). El backend consulta todos en paralelo y fusiona los
+torrents deduplicados por hash. Define `PPM_STREMIO_ADDONS` con URLs base
+separadas por comas (hasta el manifest o la raíz del addon):
+
+```
+PPM_STREMIO_ADDONS=https://torrentio.strem.fun/providers=yts,eztv,rarbg,1337x,thepiratebay|qualityfilter=720p,1080p,2160p,https://comet.elfhosted.com
+```
+
+Si no se define, se usa un addon Torrentio por defecto con filtros de calidad.
+Salud de cada addon en `GET /api/health/sources` → campo `backend.stremio`.
+
+### Streams HTTP directos (sin torrent)
+
+Segunda vía de reproducción: para películas con `imdb_code` el backend también
+expone embeds HTTP listos para meter en un `<iframe>`, ideales para usuarios con
+conexión lenta o móvil. No usan peers.
+
+Endpoint: `GET /api/movie/:imdb/streams?lang=es`
+
+Providers disponibles (orden por defecto):
+`vidsrc-xyz`, `vidlink`, `embedsu`, `autoembed`, `vidsrc-to`, `smashystream`,
+`2embed`, `superembed`.
+
+Cambia el orden / subconjunto con `PPM_STREAM_PROVIDERS`:
+
+```
+PPM_STREAM_PROVIDERS=vidsrc-xyz,vidlink,embedsu
+```
+
+Deja la variable vacía para usar el orden por defecto.
+
+> Los embeds son scrapers de sitios públicos: pueden romperse si cambian. Uso
+> personal/educativo; el operador del backend asume la responsabilidad legal en
+> su jurisdicción.
 
 
 ## Solución de problemas

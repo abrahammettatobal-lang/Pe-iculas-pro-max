@@ -136,6 +136,7 @@ class P2PStreamController {
       torrentBack: document.getElementById('torrent-back'),
       genreBar: document.getElementById('genre-bar'),
       mountPoint: document.getElementById('video-mount'),
+      embedFrame: document.getElementById('embed-frame'),
       serverSetup: document.getElementById('server-setup'),
       serverUrlInput: document.getElementById('server-url-input'),
       serverSaveBtn: document.getElementById('server-save-btn'),
@@ -682,6 +683,7 @@ class P2PStreamController {
     window.addEventListener('ppm:playback-stopped', () => {
       this._detachPlaybackExtras?.();
       this._detachPlaybackExtras = null;
+      this.hideEmbedStream();
       this.refreshContinue();
     });
 
@@ -1638,6 +1640,13 @@ class P2PStreamController {
     this.log(`Seleccionado: ${display.main} (${torrent.quality}, audio ${torrent.audio_channels}) — ${torrent.seeds} seeds.`);
     this.navigate({ type: 'watch', hash: String(torrent.hash).toLowerCase() });
 
+    if (movie.imdb_code) {
+      this.log('Probando stream HTTP directo…');
+      const embedOk = await this.tryHttpEmbed(movie.imdb_code, { preferSpanish: wantsSpanish });
+      if (embedOk) return;
+      this.log('Sin stream directo, usando torrent…');
+    }
+
     const magnetURI = makeMagnet(torrent.hash, `${movie.title} ${torrent.quality}`);
     await this.processMagnet(magnetURI, display.main);
   }
@@ -2227,6 +2236,83 @@ class P2PStreamController {
     this.ui.playerContainer?.classList.remove('player-active');
     this.ui.playerContainer?.querySelector('.player-overlay')?.remove();
     if (this.ui.playerIdle) this.ui.playerIdle.classList.remove('hidden');
+  }
+
+  /**
+   * Intenta usar un stream HTTP directo (embed) antes de caer al torrent.
+   * @returns {Promise<boolean>} true si el embed arrancó.
+   */
+  async tryHttpEmbed(imdbId, { preferSpanish = false, loadTimeoutMs = 6000 } = {}) {
+    const frame = this.ui.embedFrame;
+    if (!frame || !imdbId) return false;
+    if (/^(true|1)$/i.test(new URLSearchParams(window.location.search).get('noembed') || '')) return false;
+
+    let payload;
+    try {
+      const qs = preferSpanish ? '?lang=es' : '';
+      const res = await this.fetchJson(`/api/movie/${encodeURIComponent(imdbId)}/streams${qs}`);
+      payload = res;
+    } catch (err) {
+      console.warn('[streams] fetch fallo', err?.message || err);
+      return false;
+    }
+    const streams = Array.isArray(payload?.streams) ? payload.streams : [];
+    if (!streams.length) return false;
+
+    for (const stream of streams) {
+      const ok = await this.showEmbedStream(stream, loadTimeoutMs);
+      if (ok) {
+        this.log(`Reproduciendo vía ${stream.label || stream.provider}.`);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  showEmbedStream(stream, timeoutMs = 6000) {
+    const frame = this.ui.embedFrame;
+    const container = this.ui.playerContainer;
+    if (!frame || !container || !stream?.url) return Promise.resolve(false);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        frame.removeEventListener('load', onLoad);
+        frame.removeEventListener('error', onError);
+        clearTimeout(timer);
+        if (!ok) {
+          frame.src = 'about:blank';
+          frame.classList.add('hidden');
+          container.classList.remove('player-embed');
+        }
+        resolve(ok);
+      };
+      const onLoad = () => done(true);
+      const onError = () => done(false);
+      const timer = setTimeout(() => done(false), Math.max(1500, timeoutMs));
+
+      frame.addEventListener('load', onLoad, { once: true });
+      frame.addEventListener('error', onError, { once: true });
+
+      container.classList.add('player-embed');
+      container.classList.add('player-active');
+      frame.classList.remove('hidden');
+      frame.src = stream.url;
+      this._activeEmbed = stream;
+    });
+  }
+
+  hideEmbedStream() {
+    const frame = this.ui.embedFrame;
+    const container = this.ui.playerContainer;
+    if (frame) {
+      frame.src = 'about:blank';
+      frame.classList.add('hidden');
+    }
+    container?.classList.remove('player-embed');
+    this._activeEmbed = null;
   }
 
   log(msg, isError = false) {

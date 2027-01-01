@@ -7,16 +7,33 @@ import * as vidsrcXyz from './providers/vidsrc-xyz.js';
 import * as vidsrcTo from './providers/vidsrc-to.js';
 import * as vidlink from './providers/vidlink.js';
 import * as twoEmbed from './providers/2embed.js';
+import * as autoembed from './providers/autoembed.js';
+import * as smashystream from './providers/smashystream.js';
+import * as superembed from './providers/superembed.js';
+import * as embedsu from './providers/embedsu.js';
 
 const ALL_PROVIDERS = {
   [vidsrcXyz.id]: vidsrcXyz,
   [vidlink.id]: vidlink,
   [vidsrcTo.id]: vidsrcTo,
-  [twoEmbed.id]: twoEmbed
+  [twoEmbed.id]: twoEmbed,
+  [autoembed.id]: autoembed,
+  [smashystream.id]: smashystream,
+  [superembed.id]: superembed,
+  [embedsu.id]: embedsu
 };
 
 // Orden por defecto: fiabilidad y soporte latino primero. Sobreescribible con env.
-const DEFAULT_ORDER = [vidsrcXyz.id, vidlink.id, vidsrcTo.id, twoEmbed.id];
+const DEFAULT_ORDER = [
+  vidsrcXyz.id,
+  vidlink.id,
+  embedsu.id,
+  autoembed.id,
+  vidsrcTo.id,
+  smashystream.id,
+  twoEmbed.id,
+  superembed.id
+];
 
 function enabledProviders() {
   const raw = (process.env.PPM_STREAM_PROVIDERS || '').trim();
