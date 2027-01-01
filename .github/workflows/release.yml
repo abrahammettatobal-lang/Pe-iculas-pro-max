@@ -1,0 +1,233 @@
+name: Publicar release
+
+# Se lanza al subir un tag de versión (git tag v1.0.0 && git push origin v1.0.0)
+# o a mano desde Actions indicando la versión.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión (ej. 1.0.0). Se crea el tag v<versión>.'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: 22
+
+jobs:
+  version:
+    name: Versión
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME}"
+          fi
+          V="${V#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    name: ${{ matrix.name }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            targets: --win portable nsis --x64
+            files: |
+              release/desktop-build/*.exe
+          - name: Linux x64
+            os: ubuntu-latest
+            targets: --linux AppImage deb --x64
+            files: |
+              release/desktop-build/*.AppImage
+              release/desktop-build/*.deb
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            targets: --linux AppImage deb --arm64
+            files: |
+              release/desktop-build/*.AppImage
+              release/desktop-build/*.deb
+          - name: macOS Apple Silicon
+            os: macos-latest
+            targets: --mac dmg zip --arm64
+            files: |
+              release/desktop-build/*.dmg
+              release/desktop-build/*.zip
+          - name: macOS Intel
+            os: macos-latest
+            ffmpeg_arch: x64
+            targets: --mac dmg zip --x64
+            files: |
+              release/desktop-build/*.dmg
+              release/desktop-build/*.zip
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Fijar versión
+        run: npm version "${{ needs.version.outputs.version }}" --no-git-tag-version --allow-same-version
+
+      # En el runner de Mac (arm64) se descarga el ffmpeg de Intel para la build x64.
+      - name: ffmpeg para otra arquitectura
+        if: matrix.ffmpeg_arch
+        run: |
+          rm -f node_modules/ffmpeg-static/ffmpeg
+          npm_config_arch=${{ matrix.ffmpeg_arch }} node node_modules/ffmpeg-static/install.js
+
+      - name: Comprobar ffmpeg
+        run: test -s "$(node -p "require('ffmpeg-static')")"
+
+      - name: Configurar OpenSubtitles
+        env:
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+        run: printf 'OPENSUBTITLES_API_KEY=%s\n' "$OPENSUBTITLES_API_KEY" > .env
+
+      - run: npm run build
+      - run: npm run build:desktop-server
+
+      - name: Empaquetar
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder ${{ matrix.targets }} --publish never
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ strategy.job-index }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+  android:
+    name: Android
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - run: npm ci
+
+      - name: Fijar versión
+        run: |
+          V="${{ needs.version.outputs.version }}"
+          npm version "$V" --no-git-tag-version --allow-same-version
+          CODE=$(echo "$V" | awk -F. '{ printf "%d", ($1*10000)+($2*100)+$3 }')
+          [ "$CODE" -gt 0 ] || CODE=1
+          sed -i "s/versionCode [0-9]*/versionCode $CODE/; s/versionName \".*\"/versionName \"$V\"/" android/app/build.gradle
+
+      - name: Configurar OpenSubtitles
+        env:
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+        run: printf 'OPENSUBTITLES_API_KEY=%s\n' "$OPENSUBTITLES_API_KEY" > .env
+
+      - name: Restaurar clave de firma debug
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            mkdir -p ~/.android
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > ~/.android/debug.keystore
+          else
+            echo "::notice::Sin ANDROID_DEBUG_KEYSTORE_BASE64: el APK se firma con una clave temporal."
+          fi
+
+      - name: Compilar web y sincronizar con Android
+        run: npm run cap:sync
+
+      - name: Compilar APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Preparar APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk "PeniculasProMax-${{ needs.version.outputs.version }}-android.apk"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-android
+          path: PeniculasProMax-*-android.apk
+          if-no-files-found: error
+
+  publish:
+    name: Crear release en GitHub
+    needs: [version, desktop, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          path: out
+          merge-multiple: true
+
+      - name: Listar archivos
+        run: ls -la out
+
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          cat > notes.md <<'EOF'
+          ## Descargas
+
+          | Sistema | Archivo |
+          |---|---|
+          | Windows (instalador) | `PeniculasProMax-Setup-*.exe` |
+          | Windows (portable) | `PeniculasProMax.exe` |
+          | macOS Apple Silicon (M1/M2/M3…) | `*-mac-arm64.dmg` |
+          | macOS Intel | `*-mac-x64.dmg` |
+          | Linux x64 | `*.AppImage` / `*amd64.deb` (x86_64) |
+          | Linux ARM64 | `*arm64.AppImage` / `*arm64.deb` |
+          | Android | `*-android.apk` |
+
+          > macOS: la app no está firmada. La primera vez haz clic derecho → **Abrir**
+          > (o ejecuta `xattr -cr "/Applications/PeniculasProMax.app"`).
+          EOF
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" out/* -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "Peñículas Pro Max $TAG" \
+              --notes-file notes.md --generate-notes
+          fi

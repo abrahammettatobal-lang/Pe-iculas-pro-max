@@ -18,7 +18,8 @@
     "build:desktop-server": "node scripts/build-desktop-server.mjs",
     "desktop:exe": "npm run build && npm run build:desktop-server && electron-builder --win portable --x64",
     "desktop:installer": "npm run build && npm run build:desktop-server && electron-builder --win nsis --x64",
-    "desktop:linux": "npm run build && npm run build:desktop-server && electron-builder --linux AppImage deb --x64"
+    "desktop:linux": "npm run build && npm run build:desktop-server && electron-builder --linux AppImage deb --x64",
+    "desktop:mac": "npm run build && npm run build:desktop-server && electron-builder --mac dmg zip"
   },
   "dependencies": {
     "@capacitor/android": "^7.6.8",
@@ -109,6 +110,26 @@
           "to": "ffmpeg"
         }
       ]
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "electron/icon.png",
+      "category": "public.app-category.entertainment",
+      "identity": null,
+      "hardenedRuntime": false,
+      "artifactName": "PeniculasProMax-${version}-mac-${arch}.${ext}",
+      "extraResources": [
+        {
+          "from": "node_modules/ffmpeg-static/ffmpeg",
+          "to": "ffmpeg"
+        }
+      ]
+    },
+    "dmg": {
+      "title": "Peñículas Pro Max"
     },
     "portable": {
       "artifactName": "PeniculasProMax.exe"
