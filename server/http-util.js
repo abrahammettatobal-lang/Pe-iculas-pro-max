@@ -59,6 +59,19 @@ export async function fetchJsonWithRetry(url, options = {}, cfg = {}) {
 }
 
 /**
+ * fetchWithRetry + texto plano (HTML, RSS/XML). Devuelve null si la respuesta no es ok.
+ * Usado por fuentes que no exponen JSON (1337x, Nyaa RSS, TGX RSS).
+ */
+export async function fetchTextWithRetry(url, options = {}, cfg = {}) {
+  const res = await fetchWithRetry(url, options, cfg);
+  if (!res.ok) {
+    res.body?.cancel?.().catch(() => {});
+    return null;
+  }
+  return res.text();
+}
+
+/**
  * Parsea una cabecera Range de un solo rango (bytes=a-b, bytes=a-, bytes=-n).
  * @returns {{ start: number, end: number } | null | 'invalid'} null = sin Range; 'invalid' = 416.
  */

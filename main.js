@@ -19,6 +19,7 @@ import { attachResume, renderContinueWatching } from './features/resume.js';
 import { initSessionExtras, trackVideoSession, untrackVideoSession } from './features/session-extras.js';
 import { initBackup } from './features/backup.js';
 import { initProfiles, isKidsProfile, isKidFriendly } from './features/profiles.js';
+import { renderCategoryRows, clearCategoryRows } from './features/home-rows.js';
 import { attachPlayerExtras, detachPlayerExtras } from './features/player-extras.js';
 import { renderWatchHistory, watchHistoryStats } from './features/watch-history-view.js';
 import * as rec from './features/recommend.js';
@@ -787,9 +788,34 @@ class P2PStreamController {
     if (isBrowse) {
       this.refreshContinue();
       void this.refreshForYou();
+      this.renderCategoryRows();
     } else {
       document.getElementById('foryou-row')?.classList.add('hidden');
+      clearCategoryRows(document.getElementById('category-rows'));
     }
+  }
+
+  /** Filas horizontales tipo Netflix: Top 10, mejor calificadas, estrenos y géneros. */
+  renderCategoryRows() {
+    const kids = isKidsProfile();
+    const wanted = kids
+      ? ['animation', 'family', 'comedy', 'adventure', 'fantasy']
+      : ['action', 'comedy', 'sci-fi', 'horror', 'animation', 'drama', 'thriller', 'romance'];
+    const byId = new Map((this._genres || []).map((g) => [g.id, g]));
+    const genres = wanted.map((id) => byId.get(id)).filter(Boolean);
+    renderCategoryRows(document.getElementById('category-rows'), {
+      pool: this._allMovies || [],
+      genres,
+      fetchGenre: async (id) => {
+        const data = await this.fetchBrowsePage(1, id);
+        return this.filterBrowseBatch(data?.data?.movies ?? [], false);
+      },
+      accept: (m) => this.movieMatchesFilters(m) && this.getViableTorrents(m).length > 0,
+      onPick: (m) => this.showTorrentPicker(m),
+      onSeeAll: (g) => this.browseGenre(g.id, g.label, this._genreButtons.get(g.id)),
+      displayTitle: (m) => this.displayTitle(m),
+      seedsOf: (m) => this.getViableTorrents(m)[0]?.seeds ?? 0
+    });
   }
 
   /** Banner grande estilo Netflix con una película destacada del catálogo. */
@@ -1267,6 +1293,7 @@ class P2PStreamController {
     this.ui.homeEmpty?.classList.remove('hidden');
     this.catalogMode = null;
     this.renderHero(false);
+    clearCategoryRows(document.getElementById('category-rows'));
   }
 
   hideTorrentPicker() {
@@ -1309,6 +1336,8 @@ class P2PStreamController {
   async loadGenres() {
     try {
       const data = await this.fetchJson('/api/genres');
+      this._genres = data.genres ?? [];
+      if (this.catalogMode === 'browse') this.renderCategoryRows();
       for (const genre of data.genres ?? []) {
         const btn = document.createElement('button');
         btn.type = 'button';
