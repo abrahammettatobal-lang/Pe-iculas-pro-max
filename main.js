@@ -137,6 +137,8 @@ class P2PStreamController {
       genreBar: document.getElementById('genre-bar'),
       mountPoint: document.getElementById('video-mount'),
       embedFrame: document.getElementById('embed-frame'),
+      serverBar: document.getElementById('server-bar'),
+      serverList: document.getElementById('server-list'),
       serverSetup: document.getElementById('server-setup'),
       serverUrlInput: document.getElementById('server-url-input'),
       serverSaveBtn: document.getElementById('server-save-btn'),
@@ -1640,6 +1642,12 @@ class P2PStreamController {
     this.log(`Seleccionado: ${display.main} (${torrent.quality}, audio ${torrent.audio_channels}) — ${torrent.seeds} seeds.`);
     this.navigate({ type: 'watch', hash: String(torrent.hash).toLowerCase() });
 
+    const magnetURI = makeMagnet(torrent.hash, `${movie.title} ${torrent.quality}`);
+    this._serverStreams = [];
+    this._torrentOption = { magnetURI, title: display.main };
+    this._activeServer = null;
+    this.renderServerBar();
+
     if (movie.imdb_code) {
       this.log('Probando stream HTTP directo…');
       const embedOk = await this.tryHttpEmbed(movie.imdb_code, { preferSpanish: wantsSpanish });
@@ -1647,7 +1655,8 @@ class P2PStreamController {
       this.log('Sin stream directo, usando torrent…');
     }
 
-    const magnetURI = makeMagnet(torrent.hash, `${movie.title} ${torrent.quality}`);
+    this._activeServer = 'torrent';
+    this.renderServerBar();
     await this.processMagnet(magnetURI, display.main);
   }
 
@@ -2257,16 +2266,87 @@ class P2PStreamController {
       return false;
     }
     const streams = Array.isArray(payload?.streams) ? payload.streams : [];
+    this._serverStreams = streams;
+    this.renderServerBar();
     if (!streams.length) return false;
 
+    this._manualServer = false;
     for (const stream of streams) {
+      if (this._manualServer) return true;
+      this._activeServer = stream.provider;
+      this.renderServerBar();
       const ok = await this.showEmbedStream(stream, loadTimeoutMs);
+      if (this._manualServer) return true;
       if (ok) {
         this.log(`Reproduciendo vía ${stream.label || stream.provider}.`);
         return true;
       }
     }
+    this._activeServer = null;
+    this.renderServerBar();
     return false;
+  }
+
+  /** Pinta la barra con todos los servidores (embeds + torrent) para elegir a mano. */
+  renderServerBar() {
+    const bar = this.ui.serverBar;
+    const list = this.ui.serverList;
+    if (!bar || !list) return;
+    const streams = this._serverStreams || [];
+    const options = streams.map((s) => ({
+      id: s.provider,
+      label: s.label || s.provider,
+      hint: s.lang === 'es' ? 'ES' : (s.kind && s.kind !== 'embed' ? s.kind.toUpperCase() : '')
+    }));
+    if (this._torrentOption) options.push({ id: 'torrent', label: 'Torrent', hint: 'P2P' });
+
+    list.textContent = '';
+    for (const opt of options) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'server-btn';
+      btn.dataset.server = opt.id;
+      const active = opt.id === this._activeServer;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.textContent = opt.label;
+      if (opt.hint) {
+        const tag = document.createElement('small');
+        tag.textContent = opt.hint;
+        btn.appendChild(tag);
+      }
+      btn.addEventListener('click', () => this.switchServer(opt.id));
+      list.appendChild(btn);
+    }
+    bar.classList.toggle('hidden', options.length < 2);
+  }
+
+  /** Cambia manualmente al servidor elegido en la barra. */
+  async switchServer(id) {
+    if (!id || id === this._activeServer) return;
+    this._manualServer = true;
+    if (id === 'torrent') {
+      const opt = this._torrentOption;
+      if (!opt) return;
+      this.hideEmbedStream();
+      this._activeServer = 'torrent';
+      this.renderServerBar();
+      this.log('Cambiando a torrent…');
+      await this.processMagnet(opt.magnetURI, opt.title);
+      return;
+    }
+    const stream = (this._serverStreams || []).find((s) => s.provider === id);
+    if (!stream) return;
+    if (this.hasActivePlayback()) {
+      this.stopPlayback({ reason: 'replace', releaseTorrent: true });
+    }
+    this._activeServer = id;
+    this.renderServerBar();
+    this.log(`Cambiando a ${stream.label || stream.provider}…`);
+    // Elección manual: no se descarta por timeout, el usuario decide si cambia otra vez.
+    const ok = await this.showEmbedStream(stream, 20000);
+    if (this._activeServer !== id) return;
+    this.log(ok ? `Reproduciendo vía ${stream.label || stream.provider}.` : `${stream.label || stream.provider} no respondió. Prueba otro servidor.`, !ok);
   }
 
   showEmbedStream(stream, timeoutMs = 6000) {
