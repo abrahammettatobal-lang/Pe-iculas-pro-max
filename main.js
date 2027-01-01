@@ -18,6 +18,7 @@ import { renderDetails, shareMovie } from './features/details.js';
 import { attachResume, renderContinueWatching } from './features/resume.js';
 import { initSessionExtras, trackVideoSession, untrackVideoSession } from './features/session-extras.js';
 import { initBackup } from './features/backup.js';
+import { initProfiles, isKidsProfile, isKidFriendly } from './features/profiles.js';
 import { attachPlayerExtras, detachPlayerExtras } from './features/player-extras.js';
 import { renderWatchHistory, watchHistoryStats } from './features/watch-history-view.js';
 import * as rec from './features/recommend.js';
@@ -768,7 +769,8 @@ class P2PStreamController {
     }
     const token = (this._forYouToken = (this._forYouToken || 0) + 1);
     try {
-      const movies = await rec.buildForYou((p) => this.fetchBrowsePage(p), { pages: 2, limit: 18 });
+      let movies = await rec.buildForYou((p) => this.fetchBrowsePage(p), { pages: 2, limit: 18 });
+      if (isKidsProfile()) movies = movies.filter((m) => isKidFriendly(m));
       if (token !== this._forYouToken || this.catalogMode !== 'browse') return;
       rec.renderForYouRow(el, movies, { onPick: (mv) => this.showTorrentPicker(mv) });
       el.classList.toggle('hidden', !movies.length);
@@ -781,12 +783,74 @@ class P2PStreamController {
   updateHomeRows() {
     const isBrowse = this.catalogMode === 'browse';
     document.getElementById('continue-row')?.classList.toggle('hidden', !isBrowse);
+    this.renderHero(isBrowse);
     if (isBrowse) {
       this.refreshContinue();
       void this.refreshForYou();
     } else {
       document.getElementById('foryou-row')?.classList.add('hidden');
     }
+  }
+
+  /** Banner grande estilo Netflix con una película destacada del catálogo. */
+  renderHero(show) {
+    const el = document.getElementById('hero-banner');
+    if (!el) return;
+    const pool = show
+      ? (this._allMovies || []).filter((m) => this.movieMatchesFilters(m) && this.getViableTorrents(m).length
+        && (m.background_image || m.large_cover_image || m.medium_cover_image))
+      : [];
+    if (!pool.length) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+    const withBackdrop = pool.filter((m) => m.background_image).slice(0, 6);
+    const candidates = withBackdrop.length ? withBackdrop : pool.slice(0, 6);
+    const day = Math.floor(Date.now() / 36e5);
+    const movie = candidates[day % candidates.length];
+    const display = this.displayTitle(movie);
+    const img = movie.background_image || movie.large_cover_image || movie.medium_cover_image;
+    const meta = [
+      movie.year,
+      Number(movie.rating) > 0 ? `★ ${movie.rating}` : '',
+      movie.mpa_rating || '',
+      (movie.genres || []).slice(0, 3).join(' · ')
+    ].filter(Boolean);
+    const summary = String(movie.summary || '').trim();
+    const fav = isFavorite(movie);
+    el.innerHTML = `
+      <div class="hero-bg" style="background-image:url('${this.escapeAttr(img)}')"></div>
+      <div class="hero-shade"></div>
+      <div class="hero-content">
+        <span class="hero-kicker">Destacada hoy</span>
+        <h2 class="hero-title">${this.escapeHtml(display.main)}</h2>
+        ${meta.length ? `<p class="hero-meta">${meta.map((x) => `<span>${this.escapeHtml(String(x))}</span>`).join('')}</p>` : ''}
+        ${summary ? `<p class="hero-summary">${this.escapeHtml(summary.length > 260 ? `${summary.slice(0, 257)}…` : summary)}</p>` : ''}
+        <div class="hero-actions">
+          <button type="button" class="hero-btn hero-btn--play" data-hero="play">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l12.5-7.5Z"/></svg>Reproducir
+          </button>
+          <button type="button" class="hero-btn hero-btn--info" data-hero="info">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/></svg>Más información
+          </button>
+          <button type="button" class="hero-btn hero-btn--round" data-hero="fav" aria-label="${fav ? 'Quitar de Mi lista' : 'Agregar a Mi lista'}" title="${fav ? 'En Mi lista' : 'Mi lista'}">
+            <svg viewBox="0 0 24 24" aria-hidden="true">${fav ? '<path d="m5 12.5 4.5 4.5L19 7.5"/>' : '<path d="M12 5v14M5 12h14"/>'}</svg>
+          </button>
+        </div>
+      </div>`;
+    el.querySelector('[data-hero="play"]').addEventListener('click', () => {
+      const best = this.getViableTorrents(movie)[0];
+      if (best) void this.selectTorrent(movie, best);
+      else this.showTorrentPicker(movie);
+    });
+    el.querySelector('[data-hero="info"]').addEventListener('click', () => this.showTorrentPicker(movie));
+    el.querySelector('[data-hero="fav"]').addEventListener('click', () => {
+      const on = toggleFavorite(movie);
+      this.log(on ? 'Agregada a Mi lista.' : 'Quitada de Mi lista.');
+      this.renderHero(true);
+    });
+    el.classList.remove('hidden');
   }
 
   showDownloadsView({ fromRoute = false } = {}) {
@@ -1202,6 +1266,7 @@ class P2PStreamController {
     this.ui.loadMoreBtn.classList.add('hidden');
     this.ui.homeEmpty?.classList.remove('hidden');
     this.catalogMode = null;
+    this.renderHero(false);
   }
 
   hideTorrentPicker() {
@@ -1379,6 +1444,7 @@ class P2PStreamController {
   movieMatchesFilters(movie) {
     const f = this.filters || {};
     if (this.isDismissed?.(movie)) return false;
+    if (isKidsProfile() && !isKidFriendly(movie)) return false;
     const qs = this.getViableTorrents(movie).map((t) => t.quality);
     if (f.uhd && !qs.includes('2160p')) return false;
     if (f.hd && !qs.some((q) => q === '1080p' || q === '2160p')) return false;
@@ -3758,6 +3824,11 @@ class P2PStreamController {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  try {
+    initProfiles();
+  } catch (err) {
+    console.warn('[Peñículas] perfiles:', err);
+  }
   try {
     window.streamEngine = new P2PStreamController();
   } catch (err) {

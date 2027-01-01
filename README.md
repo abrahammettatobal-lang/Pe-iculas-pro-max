@@ -5,6 +5,8 @@ Streaming P2P con catálogo YTS + latino (Apibay), puente Node (WebTorrent + Exp
 ## Características
 
 - Catálogo **Populares**, **Solo Español** y búsqueda por género
+- **Perfiles de usuario** (hasta 5) con pantalla "¿Quién está viendo?": cada perfil tiene su propia Mi lista, historial, progreso y recomendaciones; perfiles **infantiles** que solo muestran títulos para niños y familia
+- Interfaz estilo streaming con banner de película destacada
 - Reproducción por magnet / hash con selección de calidad
 - Subtítulos del torrent y OpenSubtitles (con API key)
 - **Web:** Vite + proxy a Express en `:3001`
